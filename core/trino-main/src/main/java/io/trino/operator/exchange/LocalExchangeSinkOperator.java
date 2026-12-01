@@ -29,6 +29,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static java.util.Objects.requireNonNull;
 
 public class LocalExchangeSinkOperator
@@ -148,9 +149,20 @@ public class LocalExchangeSinkOperator
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
+        if (isSnapshotBoundary(page)) {
+            // progressive execution: the exchange merges the snapshot streams of its sinks
+            sink.addPage(page);
+            return;
+        }
         page = pagePreprocessor.apply(page);
         sink.addPage(page);
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
+    }
+
+    @Override
+    public boolean acceptsSnapshotBoundary()
+    {
+        return true;
     }
 
     @Override

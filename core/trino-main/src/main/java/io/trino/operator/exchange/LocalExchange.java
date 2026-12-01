@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import io.airlift.slice.XxHash64;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.execution.Lifespan;
 import io.trino.operator.BucketPartitionFunction;
@@ -54,6 +55,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.operator.PipelineExecutionStrategy.UNGROUPED_EXECUTION;
 import static io.trino.operator.exchange.LocalExchangeSink.finishedLocalExchangeSink;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
@@ -72,6 +74,8 @@ public class LocalExchange
     private final List<LocalExchangeSource> sources;
 
     private final LocalExchangeMemoryManager memoryManager;
+    // progressive execution: merges the snapshot streams of the sinks
+    private final Optional<SnapshotMergingBuffer> snapshotMergingBuffer;
 
     @GuardedBy("this")
     private boolean allSourcesFinished;
@@ -101,7 +105,8 @@ public class LocalExchange
             List<Type> partitionChannelTypes,
             Optional<Integer> partitionHashChannel,
             DataSize maxBufferedBytes,
-            BlockTypeOperators blockTypeOperators)
+            BlockTypeOperators blockTypeOperators,
+            Optional<Duration> snapshotMergeInterval)
     {
         this.allSinkFactories = Stream.generate(() -> new LocalExchangeSinkFactory(LocalExchange.this))
                 .limit(sinkFactoryCount)
@@ -120,6 +125,14 @@ public class LocalExchange
                 .collect(toImmutableList());
 
         this.memoryManager = new LocalExchangeMemoryManager(maxBufferedBytes.toBytes());
+        if (snapshotMergeInterval.isPresent()) {
+            checkArgument(partitioning.equals(SINGLE_DISTRIBUTION) && bufferCount == 1, "snapshots can be merged only by a gathering exchange");
+            SnapshotMergingBuffer mergingBuffer = new SnapshotMergingBuffer(getOnlyElement(buffers), memoryManager, snapshotMergeInterval.get());
+            snapshotMergingBuffer = Optional.of(mergingBuffer);
+            exchangerSupplier = mergingBuffer::createExchanger;
+            return;
+        }
+        snapshotMergingBuffer = Optional.empty();
         if (partitioning.equals(SINGLE_DISTRIBUTION)) {
             exchangerSupplier = () -> new BroadcastExchanger(buffers, memoryManager);
         }
@@ -333,6 +346,8 @@ public class LocalExchange
             }
         }
 
+        // all the producers of snapshots are finished, so the final result is known
+        snapshotMergingBuffer.ifPresent(SnapshotMergingBuffer::allProducersFinished);
         sources.forEach(LocalExchangeSource::finish);
     }
 
@@ -354,6 +369,9 @@ public class LocalExchange
         private final DataSize maxBufferedBytes;
         private final BlockTypeOperators blockTypeOperators;
         private final int bufferCount;
+
+        @GuardedBy("this")
+        private Optional<Duration> snapshotMergeInterval = Optional.empty();
 
         @GuardedBy("this")
         private boolean noMoreSinkFactories;
@@ -395,6 +413,17 @@ public class LocalExchange
             this.bufferCount = computeBufferCount(partitioning, defaultConcurrency, partitionChannels);
         }
 
+        /**
+         * Progressive execution: the sinks of the exchange write streams of snapshots, which must be merged
+         * into a single stream. Must be called before the exchange is created.
+         */
+        public synchronized void enableSnapshotMerging(Duration minSnapshotInterval)
+        {
+            checkState(localExchangeMap.isEmpty(), "exchange already created");
+            checkArgument(bufferCount == 1, "snapshots can be merged only by a gathering exchange");
+            this.snapshotMergeInterval = Optional.of(requireNonNull(minSnapshotInterval, "minSnapshotInterval is null"));
+        }
+
         public synchronized LocalExchangeSinkFactoryId newSinkFactoryId()
         {
             checkState(!noMoreSinkFactories);
@@ -433,7 +462,8 @@ public class LocalExchange
                         partitionChannelTypes,
                         partitionHashChannel,
                         maxBufferedBytes,
-                        blockTypeOperators);
+                        blockTypeOperators,
+                        snapshotMergeInterval);
                 for (LocalExchangeSinkFactoryId closedSinkFactoryId : closedSinkFactories) {
                     localExchange.getSinkFactory(closedSinkFactoryId).close();
                 }

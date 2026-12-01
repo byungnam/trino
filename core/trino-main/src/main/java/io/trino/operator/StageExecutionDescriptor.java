@@ -16,9 +16,11 @@ package io.trino.operator;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableSet;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer.ProgressiveRegion;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -31,9 +33,17 @@ public class StageExecutionDescriptor
 {
     private final StageExecutionStrategy stageExecutionStrategy;
     private final Set<PlanNodeId> groupedExecutionScanNodes;
+    // the part of the query plan executed progressively, if any; it may span multiple stages
+    private final Optional<ProgressiveRegion> progressiveRegion;
 
     private StageExecutionDescriptor(StageExecutionStrategy strategy, Set<PlanNodeId> groupedExecutionScanNodes)
     {
+        this(strategy, groupedExecutionScanNodes, Optional.empty());
+    }
+
+    private StageExecutionDescriptor(StageExecutionStrategy strategy, Set<PlanNodeId> groupedExecutionScanNodes, Optional<ProgressiveRegion> progressiveRegion)
+    {
+        this.progressiveRegion = requireNonNull(progressiveRegion, "progressiveRegion is null");
         switch (strategy) {
             case UNGROUPED_EXECUTION:
                 checkArgument(groupedExecutionScanNodes.isEmpty(), "groupedExecutionScanNodes must be empty if stage execution strategy is ungrouped execution");
@@ -90,14 +100,27 @@ public class StageExecutionDescriptor
         return groupedExecutionScanNodes.contains(scanNodeId);
     }
 
+    public StageExecutionDescriptor withProgressiveRegion(ProgressiveRegion progressiveRegion)
+    {
+        return new StageExecutionDescriptor(stageExecutionStrategy, groupedExecutionScanNodes, Optional.of(progressiveRegion));
+    }
+
+    @JsonProperty
+    public Optional<ProgressiveRegion> getProgressiveRegion()
+    {
+        return progressiveRegion;
+    }
+
     @JsonCreator
     public static StageExecutionDescriptor jsonCreator(
             @JsonProperty("strategy") StageExecutionStrategy strategy,
-            @JsonProperty("groupedExecutionScanNodes") Set<PlanNodeId> groupedExecutionCapableScanNodes)
+            @JsonProperty("groupedExecutionScanNodes") Set<PlanNodeId> groupedExecutionCapableScanNodes,
+            @JsonProperty("progressiveRegion") Optional<ProgressiveRegion> progressiveRegion)
     {
         return new StageExecutionDescriptor(
                 requireNonNull(strategy, "strategy is null"),
-                ImmutableSet.copyOf(requireNonNull(groupedExecutionCapableScanNodes, "groupedExecutionCapableScanNodes is null")));
+                ImmutableSet.copyOf(requireNonNull(groupedExecutionCapableScanNodes, "groupedExecutionCapableScanNodes is null")),
+                progressiveRegion == null ? Optional.empty() : progressiveRegion);
     }
 
     @JsonProperty("groupedExecutionScanNodes")

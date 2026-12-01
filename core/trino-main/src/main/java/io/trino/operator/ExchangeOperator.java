@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.units.Duration;
 import io.trino.connector.CatalogName;
 import io.trino.execution.buffer.PagesSerde;
 import io.trino.execution.buffer.PagesSerdeFactory;
@@ -45,7 +46,19 @@ public class ExchangeOperator
         private final ExchangeClientSupplier exchangeClientSupplier;
         private final PagesSerdeFactory serdeFactory;
         private ExchangeClient exchangeClient;
+        private Optional<Duration> snapshotMergeInterval = Optional.empty();
         private boolean closed;
+
+        /**
+         * Progressive execution: the remote tasks produce streams of snapshots, which must be merged into a single stream.
+         * The merged stream must be consumed by a single driver. Must be called before the first operator is created.
+         */
+        public ExchangeOperatorFactory withSnapshotMerging(Duration minSnapshotInterval)
+        {
+            checkState(exchangeClient == null, "operator already created");
+            this.snapshotMergeInterval = Optional.of(requireNonNull(minSnapshotInterval, "minSnapshotInterval is null"));
+            return this;
+        }
 
         public ExchangeOperatorFactory(
                 int operatorId,
@@ -72,6 +85,10 @@ public class ExchangeOperator
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, sourceId, ExchangeOperator.class.getSimpleName());
             if (exchangeClient == null) {
                 exchangeClient = exchangeClientSupplier.get(driverContext.getPipelineContext().localSystemMemoryContext());
+                snapshotMergeInterval.ifPresent(exchangeClient::enableSnapshotMerging);
+            }
+            else {
+                checkState(snapshotMergeInterval.isEmpty(), "merged snapshots must be consumed by a single driver");
             }
 
             return new ExchangeOperator(

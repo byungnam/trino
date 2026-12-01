@@ -119,8 +119,8 @@ public class AddLocalExchanges
     @Override
     public PlanNode optimize(PlanNode plan, Session session, TypeProvider types, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, WarningCollector warningCollector)
     {
-        // Progressive execution: the aggregation producing snapshots and everything above it must be executed
-        // as a single stream, so that snapshots of different drivers do not have to be aligned
+        // Progressive execution: the aggregation producing snapshots is parallelized as usual. The snapshot streams
+        // of its drivers are merged by a gathering exchange, and everything above it is executed as a single stream.
         Optional<ProgressiveRegion> progressiveRegion = Optional.empty();
         if (isProgressiveExecutionEnabled(session)) {
             progressiveRegion = ProgressiveExecutionAnalyzer.analyze(plan);
@@ -147,7 +147,12 @@ public class AddLocalExchanges
 
         private boolean isProgressive(PlanNode node)
         {
-            return progressiveRegion.isPresent() && progressiveRegion.get().contains(node.getId());
+            return progressiveRegion.isPresent() && progressiveRegion.get().getReplayedNodes().contains(node.getId());
+        }
+
+        private boolean isProgressiveSnapshotSource(PlanNode node)
+        {
+            return progressiveRegion.isPresent() && progressiveRegion.get().getSnapshotSource().equals(node.getId());
         }
 
         private PlanWithProperties planProgressive(PlanNode node)
@@ -155,10 +160,6 @@ public class AddLocalExchanges
             checkArgument(node.getSources().size() == 1, "unexpected node with multiple sources: %s", node);
             if (node instanceof OutputNode) {
                 return planAndEnforceChildren(node, singleStream().withOrderSensitivity(), singleStream().withOrderSensitivity());
-            }
-            if (node.getId().equals(progressiveRegion.get().getSnapshotSource())) {
-                // the input of the snapshot source is processed as usual
-                return planAndEnforceChildren(node, singleStream(), defaultParallelism(session));
             }
             return planAndEnforceChildren(node, singleStream(), singleStream());
         }
@@ -425,7 +426,8 @@ public class AddLocalExchanges
             PlanWithProperties child = planAndEnforce(node.getSource(), childRequirements, childRequirements);
 
             List<Symbol> preGroupedSymbols = ImmutableList.of();
-            if (LocalProperties.match(child.getProperties().getLocalProperties(), LocalProperties.grouped(groupingKeys)).get(0).isEmpty()) {
+            // a streaming aggregation cannot produce snapshots
+            if (!isProgressiveSnapshotSource(node) && LocalProperties.match(child.getProperties().getLocalProperties(), LocalProperties.grouped(groupingKeys)).get(0).isEmpty()) {
                 // !isPresent() indicates the property was satisfied completely
                 preGroupedSymbols = groupingKeys;
             }
@@ -654,6 +656,10 @@ public class AddLocalExchanges
         public PlanWithProperties visitExchange(ExchangeNode node, StreamPreferredProperties parentPreferences)
         {
             checkArgument(node.getScope() != LOCAL, "AddLocalExchanges cannot process a plan containing a local exchange");
+            if (isProgressive(node)) {
+                // Every task writes a single stream of snapshots to its output. The streams of the tasks are merged by the remote exchange.
+                return planAndEnforceChildren(node, singleStream(), defaultParallelism(session));
+            }
             // this node changes the input organization completely, so we do not pass through parent preferences
             if (node.getOrderingScheme().isPresent()) {
                 return planAndEnforceChildren(

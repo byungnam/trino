@@ -135,8 +135,8 @@ public class AddExchanges
     @Override
     public PlanNode optimize(PlanNode plan, Session session, TypeProvider types, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, WarningCollector warningCollector)
     {
-        // Progressive execution: the aggregation producing snapshots (and thus everything above it) must run
-        // on a single node, so that snapshots of different tasks do not have to be aligned
+        // Progressive execution: the aggregation producing snapshots is distributed as usual. The snapshot streams of
+        // its tasks can be merged only by a gathering exchange, so the nodes above it must not be repartitioned.
         Optional<ProgressiveRegion> progressiveRegion = Optional.empty();
         if (isProgressiveExecutionEnabled(session)) {
             progressiveRegion = ProgressiveExecutionAnalyzer.analyze(plan);
@@ -186,6 +186,29 @@ public class AddExchanges
             return rebaseAndDeriveProperties(node, planChild(node, translatedPreferred));
         }
 
+        /**
+         * Is the node evaluated for every snapshot of the progressive execution?
+         */
+        private boolean isProgressivelyReplayed(PlanNode node)
+        {
+            return progressiveRegion.isPresent() && progressiveRegion.get().getReplayedNodes().contains(node.getId());
+        }
+
+        /**
+         * Progressive execution: a node that would normally require its input to be repartitioned is executed
+         * on a single node instead, after the snapshot streams are merged by a gathering exchange.
+         */
+        private PlanWithProperties planProgressiveOnSingleNode(PlanNode node)
+        {
+            PlanWithProperties child = planChild(node, PreferredProperties.any());
+            if (!child.getProperties().isSingleNode()) {
+                child = withDerivedProperties(
+                        gatheringExchange(idAllocator.getNextId(), REMOTE, child.getNode()),
+                        child.getProperties());
+            }
+            return rebaseAndDeriveProperties(node, child);
+        }
+
         @Override
         public PlanWithProperties visitOutput(OutputNode node, PreferredProperties preferredProperties)
         {
@@ -219,8 +242,11 @@ public class AddExchanges
         {
             Set<Symbol> partitioningRequirement = ImmutableSet.copyOf(node.getGroupingKeys());
 
-            boolean preferSingleNode = node.hasSingleNodeExecutionPreference(metadata) ||
-                    progressiveRegion.map(region -> region.getSnapshotSource().equals(node.getId())).orElse(false);
+            if (isProgressivelyReplayed(node)) {
+                return planProgressiveOnSingleNode(node);
+            }
+
+            boolean preferSingleNode = node.hasSingleNodeExecutionPreference(metadata);
             PreferredProperties preferredProperties = preferSingleNode ? PreferredProperties.undistributed() : PreferredProperties.any();
 
             if (!node.getGroupingKeys().isEmpty()) {
@@ -278,6 +304,10 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitMarkDistinct(MarkDistinctNode node, PreferredProperties preferredProperties)
         {
+            if (isProgressivelyReplayed(node)) {
+                return planProgressiveOnSingleNode(node);
+            }
+
             PreferredProperties preferredChildProperties = computePreference(
                     partitionedWithLocal(ImmutableSet.copyOf(node.getDistinctSymbols()), grouped(node.getDistinctSymbols())),
                     preferredProperties);
@@ -302,6 +332,10 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitWindow(WindowNode node, PreferredProperties preferredProperties)
         {
+            if (isProgressivelyReplayed(node)) {
+                return planProgressiveOnSingleNode(node);
+            }
+
             List<LocalProperty<Symbol>> desiredProperties = new ArrayList<>();
             if (!node.getPartitionBy().isEmpty()) {
                 desiredProperties.add(new GroupingProperty<>(node.getPartitionBy()));
@@ -337,6 +371,10 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitRowNumber(RowNumberNode node, PreferredProperties preferredProperties)
         {
+            if (isProgressivelyReplayed(node)) {
+                return planProgressiveOnSingleNode(node);
+            }
+
             if (node.getPartitionBy().isEmpty()) {
                 PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
 
@@ -375,6 +413,10 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitTopNRanking(TopNRankingNode node, PreferredProperties preferredProperties)
         {
+            if (isProgressivelyReplayed(node)) {
+                return planProgressiveOnSingleNode(node);
+            }
+
             PreferredProperties preferredChildProperties;
             Function<PlanNode, PlanNode> addExchange;
 
@@ -435,6 +477,10 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitSort(SortNode node, PreferredProperties preferredProperties)
         {
+            if (isProgressivelyReplayed(node)) {
+                return planProgressiveOnSingleNode(node);
+            }
+
             PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
 
             if (child.getProperties().isSingleNode()) {
@@ -679,13 +725,16 @@ public class AddExchanges
 
             JoinNode.DistributionType distributionType = node.getDistributionType().orElseThrow(() -> new IllegalArgumentException("distributionType not yet set"));
 
-            if (progressiveRegion.isPresent() && progressiveRegion.get().contains(node.getId())) {
-                // Progressive execution: the probe side is a sequence of snapshots produced on a single node,
-                // so the join is executed on that node, with the complete build side gathered there
+            if (isProgressivelyReplayed(node)) {
+                // Progressive execution: the probe side is a stream of snapshots, which cannot be repartitioned.
+                // The join is executed on a single node, with the merged snapshots and the complete build side gathered there.
                 PlanWithProperties left = node.getLeft().accept(this, PreferredProperties.any());
-                if (left.getProperties().isSingleNode()) {
-                    return planReplicatedJoin(node, left);
+                if (!left.getProperties().isSingleNode()) {
+                    left = withDerivedProperties(
+                            gatheringExchange(idAllocator.getNextId(), REMOTE, left.getNode()),
+                            left.getProperties());
                 }
+                return planReplicatedJoin(node, left);
             }
 
             if (distributionType == JoinNode.DistributionType.REPLICATED) {

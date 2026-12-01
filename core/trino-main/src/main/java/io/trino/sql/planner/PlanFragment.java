@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
 import io.trino.cost.StatsAndCosts;
 import io.trino.operator.StageExecutionDescriptor;
 import io.trino.spi.type.Type;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer.ProgressiveRegion;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -256,6 +257,11 @@ public class PlanFragment
     public PlanFragment withBucketToPartition(Optional<int[]> bucketToPartition)
     {
         return new PlanFragment(id, root, symbols, partitioning, partitionedSources, partitioningScheme.withBucketToPartition(bucketToPartition), stageExecutionDescriptor, statsAndCosts, jsonRepresentation);
+    }
+
+    public PlanFragment withProgressiveRegion(ProgressiveRegion progressiveRegion)
+    {
+        return new PlanFragment(id, root, symbols, partitioning, partitionedSources, partitioningScheme, stageExecutionDescriptor.withProgressiveRegion(progressiveRegion), statsAndCosts, jsonRepresentation);
     }
 
     public PlanFragment withFixedLifespanScheduleGroupedExecution(List<PlanNodeId> capableTableScanNodes)

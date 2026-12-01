@@ -13,12 +13,15 @@
  */
 package io.trino.sql.planner;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.EnforceSingleRowNode;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
@@ -40,6 +43,7 @@ import java.util.function.Predicate;
 
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.JoinNode.Type.INNER;
 import static io.trino.sql.planner.plan.JoinNode.Type.LEFT;
 import static java.util.Objects.requireNonNull;
@@ -52,8 +56,10 @@ import static java.util.Objects.requireNonNull;
  * the query output (the <i>progressive region</i>) is re-evaluated for every snapshot. Everything below
  * the snapshot source runs as usual.
  * <p>
- * The region must be a chain of nodes that can be re-evaluated for partial input and it must
- * be executed as a single stream (one task, one driver), so that snapshots are never interleaved.
+ * The region must be a chain of nodes that can be re-evaluated for partial input. The snapshot source,
+ * and the nodes directly above it, are executed in parallel by multiple drivers and tasks, each of them producing
+ * its own stream of snapshots. These streams are merged by gathering exchanges
+ * (see {@link io.trino.operator.progressive.SnapshotMerger}), which are the only exchanges allowed in the region.
  * A join can be a part of the region when the snapshots are its probe side: every snapshot is
  * then joined with the complete build side, which is computed as usual.
  * The analysis is purely structural, so it gives consistent answers when applied to the logical plan
@@ -107,6 +113,12 @@ public final class ProgressiveExecutionAnalyzer
                 node instanceof EnforceSingleRowNode) {
             return true;
         }
+        if (node instanceof ExchangeNode) {
+            // A gathering exchange merges the snapshot streams of its producers into a single stream.
+            // Other exchanges would have to split snapshots, and a merging exchange would have to order them.
+            ExchangeNode exchange = (ExchangeNode) node;
+            return exchange.getType() == GATHER && exchange.getSources().size() == 1 && exchange.getOrderingScheme().isEmpty();
+        }
         if (node instanceof JoinNode) {
             // The snapshots are joined, as the probe side, with the complete build side.
             // The region continues in the first source of the node, which is the probe side.
@@ -116,8 +128,8 @@ public final class ProgressiveExecutionAnalyzer
             return !((LimitNode) node).isWithTies();
         }
         if (node instanceof AggregationNode) {
-            AggregationNode aggregation = (AggregationNode) node;
-            return isFinalStep(aggregation) && !hasMixedGroupingSets(aggregation);
+            // a partial aggregation is evaluated for every snapshot by each producer, and the final one after their snapshots are merged
+            return !hasMixedGroupingSets((AggregationNode) node);
         }
         return false;
     }
@@ -216,7 +228,10 @@ public final class ProgressiveExecutionAnalyzer
         private final PlanNodeId snapshotSource;
         private final Set<PlanNodeId> replayedNodes;
 
-        private ProgressiveRegion(PlanNodeId snapshotSource, Set<PlanNodeId> replayedNodes)
+        @JsonCreator
+        public ProgressiveRegion(
+                @JsonProperty("snapshotSource") PlanNodeId snapshotSource,
+                @JsonProperty("replayedNodes") Set<PlanNodeId> replayedNodes)
         {
             this.snapshotSource = requireNonNull(snapshotSource, "snapshotSource is null");
             this.replayedNodes = ImmutableSet.copyOf(requireNonNull(replayedNodes, "replayedNodes is null"));
@@ -225,6 +240,7 @@ public final class ProgressiveExecutionAnalyzer
         /**
          * The aggregation that produces snapshots.
          */
+        @JsonProperty
         public PlanNodeId getSnapshotSource()
         {
             return snapshotSource;
@@ -233,6 +249,7 @@ public final class ProgressiveExecutionAnalyzer
         /**
          * Nodes between the snapshot source (exclusive) and the plan root (inclusive).
          */
+        @JsonProperty
         public Set<PlanNodeId> getReplayedNodes()
         {
             return replayedNodes;

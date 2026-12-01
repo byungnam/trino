@@ -28,6 +28,7 @@ import org.intellij.lang.annotations.Language;
 import org.testng.annotations.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -81,6 +82,35 @@ public class TestProgressiveExecution
         assertProgressive(
                 "SELECT n.name, count(*) c FROM tpch.sf1.orders o JOIN tpch.sf1.customer cu ON o.custkey = cu.custkey JOIN tpch.tiny.nation n ON cu.nationkey = n.nationkey GROUP BY n.name ORDER BY c DESC, n.name LIMIT 5",
                 true);
+    }
+
+    @Test
+    public void testFinalAggregationIsDistributed()
+    {
+        // The aggregation producing snapshots runs in all the tasks of a hash partitioned stage, as usual.
+        // The snapshot streams of the tasks are merged by the gathering exchange above it.
+        assertThat(fragmentOfFinalAggregation("SELECT custkey, count(*) FROM tpch.sf1.orders GROUP BY custkey"))
+                .contains("[HASH]");
+        // partial TopN is evaluated for every snapshot in the tasks of the aggregation
+        assertThat(fragmentOfFinalAggregation("SELECT custkey, count(*) c FROM tpch.sf1.orders GROUP BY custkey ORDER BY c DESC, custkey LIMIT 10"))
+                .contains("[HASH]")
+                .contains("TopNPartial");
+
+        assertProgressiveWithPartialResults("SELECT custkey, count(*) c FROM tpch.sf1.orders GROUP BY custkey ORDER BY c DESC, custkey LIMIT 10", true);
+        assertProgressiveWithPartialResults("SELECT orderkey % 100000 k, count(*) c, sum(CAST(quantity AS decimal(12, 2))) q FROM tpch.sf1.lineitem GROUP BY 1", false);
+        // aggregation of the merged snapshots: its partial step is evaluated in the tasks of the snapshot source
+        assertProgressiveWithPartialResults(
+                "SELECT c, count(*) FROM (SELECT custkey, count(*) c FROM tpch.sf1.orders GROUP BY custkey) GROUP BY c",
+                false);
+    }
+
+    private String fragmentOfFinalAggregation(@Language("SQL") String sql)
+    {
+        String plan = (String) computeActual(progressiveSession(), "EXPLAIN (TYPE DISTRIBUTED) " + sql).getOnlyValue();
+        return Arrays.stream(plan.split("(?m)^Fragment "))
+                .filter(fragment -> fragment.contains("Aggregate(FINAL)"))
+                .reduce((first, second) -> second)
+                .orElseThrow(() -> new AssertionError("no final aggregation in plan:\n" + plan));
     }
 
     @Test

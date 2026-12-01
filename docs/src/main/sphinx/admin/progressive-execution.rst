@@ -64,6 +64,35 @@ query continues. Only a failure of the final result is a failure of the query.
 The part of the query below the snapshot source, including table scans, joins
 and partial aggregations, is executed as usual on all the workers.
 
+Distributed execution
+^^^^^^^^^^^^^^^^^^^^^
+
+The snapshot source is distributed like any other aggregation: it runs in
+all the tasks of a hash partitioned stage, and in multiple drivers of every task.
+Every driver produces its own stream of snapshots, at its own pace, for its part
+of the groups.
+
+The streams are merged by the gathering exchanges above the snapshot source,
+both between the drivers of a task and between the tasks of a stage. An exchange
+keeps the most recent complete snapshot of each of its producers. When any of
+them changes, the exchange outputs a merged snapshot that consists of the most
+recent snapshots of all the producers::
+
+    task A:   [A0] BOUNDARY [A1] BOUNDARY ............ [A final]
+    task B:   ...... [B0] BOUNDARY ...... [B1] BOUNDARY [B final]
+    merged:   [A0] BOUNDARY [A1, B0] BOUNDARY [A1, B1] BOUNDARY [A final, B final]
+
+Snapshots of different producers do not have to be taken at the same moment,
+because the producers aggregate disjoint sets of groups. The final result is
+output when all the producers are finished.
+
+Operators that do not need all the rows in one place are evaluated for every
+snapshot before the streams are merged, in the tasks of the snapshot source.
+This includes filters, projections, and the partial steps of ``ORDER BY ... LIMIT``,
+``LIMIT``, and aggregations. Operators that would require the rows to be
+repartitioned, such as window functions, sorting, joins, and the final steps of
+aggregations, are evaluated on a single node for the merged snapshots.
+
 Supported queries
 -----------------
 
@@ -123,9 +152,14 @@ Semi joins (``IN`` with a subquery) and unions are not supported yet.
 Limitations
 -----------
 
-* The snapshot source, and everything above it, is executed by a single
-  driver on a single node, so that snapshots never have to be merged.
-  Queries producing very many groups may run slower than usual.
+* An exchange that merges snapshots keeps the most recent snapshot of every
+  producer in memory, and it cannot pass rows downstream before it knows whether
+  they belong to a partial result or to the final one. A query that returns
+  a very large result without reducing it above the aggregation, for example
+  with ``LIMIT``, therefore uses memory proportional to the size of the result.
+* Window functions, sorting, and the final steps of aggregations above the snapshot
+  source are executed on a single node.
+* Stages using grouped execution of bucketed tables are not progressive.
 * A join above the snapshot source is executed on a single node, with its
   complete build side in memory on that node.
 * Operators below the snapshot source are not progressive. For example,

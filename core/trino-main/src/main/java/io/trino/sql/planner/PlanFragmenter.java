@@ -30,6 +30,8 @@ import io.trino.spi.TrinoWarning;
 import io.trino.spi.connector.ConnectorPartitionHandle;
 import io.trino.spi.connector.ConnectorPartitioningHandle;
 import io.trino.spi.type.Type;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer.ProgressiveRegion;
+import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.ExplainAnalyzeNode;
@@ -68,6 +70,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getQueryMaxStageCount;
 import static io.trino.SystemSessionProperties.isDynamicScheduleForGroupedExecution;
 import static io.trino.SystemSessionProperties.isForceSingleNodeOutput;
+import static io.trino.SystemSessionProperties.isProgressiveExecutionEnabled;
 import static io.trino.operator.StageExecutionDescriptor.ungroupedExecution;
 import static io.trino.spi.StandardErrorCode.QUERY_HAS_TOO_MANY_STAGES;
 import static io.trino.spi.connector.NotPartitionedPartitionHandle.NOT_PARTITIONED;
@@ -107,6 +110,12 @@ public class PlanFragmenter
     {
         Fragmenter fragmenter = new Fragmenter(session, metadata, plan.getTypes(), plan.getStatsAndCosts());
 
+        // Progressive execution may span multiple stages, so it is analyzed for the whole plan
+        Optional<ProgressiveRegion> progressiveRegion = Optional.empty();
+        if (isProgressiveExecutionEnabled(session)) {
+            progressiveRegion = ProgressiveExecutionAnalyzer.analyze(plan.getRoot());
+        }
+
         FragmentProperties properties = new FragmentProperties(new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), plan.getRoot().getOutputSymbols()));
         if (forceSingleNode || isForceSingleNodeOutput(session)) {
             properties = properties.setSingleNodeDistribution();
@@ -116,6 +125,9 @@ public class PlanFragmenter
         SubPlan subPlan = fragmenter.buildRootFragment(root, properties);
         subPlan = reassignPartitioningHandleIfNecessary(session, subPlan);
         subPlan = analyzeGroupedExecution(session, subPlan);
+        if (progressiveRegion.isPresent()) {
+            subPlan = setProgressiveRegion(subPlan, progressiveRegion.get());
+        }
 
         checkState(!isForceSingleNodeOutput(session) || subPlan.getFragment().getPartitioning().isSingleNode(), "Root of PlanFragment is not single node");
 
@@ -143,6 +155,29 @@ public class PlanFragmenter
                     stageCountSoftLimit,
                     TOO_MANY_STAGES_MESSAGE)));
         }
+    }
+
+    private static SubPlan setProgressiveRegion(SubPlan subPlan, ProgressiveRegion region)
+    {
+        // Snapshots are not supported with grouped execution, where a stage is executed bucket by bucket
+        boolean groupedExecution = subPlan.getAllFragments().stream()
+                .filter(fragment -> fragment.getStageExecutionDescriptor().isStageGroupedExecution())
+                .anyMatch(fragment -> PlanNodeSearcher.searchFrom(fragment.getRoot())
+                        .where(node -> region.contains(node.getId()))
+                        .matches());
+        if (groupedExecution) {
+            return subPlan;
+        }
+        return withProgressiveRegion(subPlan, region);
+    }
+
+    private static SubPlan withProgressiveRegion(SubPlan subPlan, ProgressiveRegion region)
+    {
+        return new SubPlan(
+                subPlan.getFragment().withProgressiveRegion(region),
+                subPlan.getChildren().stream()
+                        .map(child -> withProgressiveRegion(child, region))
+                        .collect(toImmutableList()));
     }
 
     private SubPlan analyzeGroupedExecution(Session session, SubPlan subPlan)

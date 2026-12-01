@@ -20,10 +20,12 @@ import io.airlift.http.client.HttpClient;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.buffer.PageCodecMarker;
+import io.trino.execution.buffer.PageCodecMarker.MarkerSet;
 import io.trino.execution.buffer.SerializedPage;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.HttpPageBufferClient.ClientCallback;
 import io.trino.operator.WorkProcessor.ProcessState;
+import io.trino.operator.progressive.SnapshotMerger;
 import io.trino.sql.analyzer.FeaturesConfig.DataIntegrityVerification;
 
 import javax.annotation.Nullable;
@@ -51,6 +53,7 @@ import static com.google.common.collect.Sets.newConcurrentHashSet;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 @ThreadSafe
 public class ExchangeClient
@@ -98,6 +101,11 @@ public class ExchangeClient
     private final LocalMemoryContext systemMemoryContext;
     private final Executor pageBufferClientCallbackExecutor;
 
+    // Progressive execution: when set, every remote task is a producer of a stream of snapshots.
+    // The streams are merged, so that the consumer receives a single stream of snapshots.
+    @GuardedBy("this")
+    private SnapshotMerger<HttpPageBufferClient, SerializedPage> snapshotMerger;
+
     // ExchangeClientStatus.mergeWith assumes all clients have the same bufferCapacity.
     // Please change that method accordingly when this assumption becomes not true.
     public ExchangeClient(
@@ -125,6 +133,41 @@ public class ExchangeClient
         this.systemMemoryContext = systemMemoryContext;
         this.maxBufferRetainedSizeInBytes = Long.MIN_VALUE;
         this.pageBufferClientCallbackExecutor = requireNonNull(pageBufferClientCallbackExecutor, "pageBufferClientCallbackExecutor is null");
+    }
+
+    /**
+     * Progressive execution: merge the snapshot streams of the remote tasks (see {@link SnapshotMerger}).
+     * Must be called before the first location is added.
+     */
+    public synchronized void enableSnapshotMerging(Duration minSnapshotInterval)
+    {
+        checkState(allClients.isEmpty(), "locations already added");
+        MarkerSet markers = MarkerSet.empty();
+        markers.add(PageCodecMarker.SNAPSHOT_BOUNDARY);
+        SerializedPage boundary = new SerializedPage(EMPTY_SLICE, markers, 0, 0);
+        snapshotMerger = new SnapshotMerger<>(
+                SerializedPage::isSnapshotBoundary,
+                SerializedPage::isSnapshotAborted,
+                boundary,
+                SerializedPage::getRetainedSizeInBytes,
+                minSnapshotInterval.roundTo(NANOSECONDS),
+                System::nanoTime);
+    }
+
+    /**
+     * Makes a new merged snapshot available to the consumer, if there is one, and the consumer has processed the previous one.
+     */
+    @GuardedBy("this")
+    private void offerMergedSnapshot()
+    {
+        if (snapshotMerger == null || snapshotMerger.isFinished() || isClosed() || !pageBuffer.isEmpty()) {
+            return;
+        }
+        List<SerializedPage> snapshot = snapshotMerger.pollSnapshot();
+        if (!snapshot.isEmpty()) {
+            pageBuffer.addAll(snapshot);
+            notifyBlockedCallers();
+        }
     }
 
     public ExchangeClientStatus getStatus()
@@ -241,7 +284,11 @@ public class ExchangeClient
         }
 
         synchronized (this) {
-            if (!closed.get()) {
+            if (snapshotMerger != null) {
+                // the pages are accounted for by the merger
+                offerMergedSnapshot();
+            }
+            else if (!closed.get()) {
                 bufferRetainedSizeInBytes -= page.getRetainedSizeInBytes();
                 systemMemoryContext.setBytes(bufferRetainedSizeInBytes);
             }
@@ -290,6 +337,10 @@ public class ExchangeClient
 
         // if finished, add the end marker
         if (noMoreLocations && completedClients.size() == allClients.size()) {
+            if (snapshotMerger != null && !snapshotMerger.isFinished()) {
+                // all the producers are finished, so the final result is known
+                pageBuffer.addAll(snapshotMerger.finish());
+            }
             if (pageBuffer.peekLast() != NO_MORE_PAGES) {
                 checkState(pageBuffer.add(NO_MORE_PAGES), "Could not add no more pages marker");
             }
@@ -338,7 +389,7 @@ public class ExchangeClient
         }
     }
 
-    private boolean addPages(List<SerializedPage> pages)
+    private boolean addPages(HttpPageBufferClient client, List<SerializedPage> pages)
     {
         // Compute stats before acquiring the lock
         long pagesRetainedSizeInBytes = 0;
@@ -354,7 +405,17 @@ public class ExchangeClient
                 return false;
             }
 
-            if (!pages.isEmpty()) {
+            if (snapshotMerger != null) {
+                // The pages cannot be passed to the consumer until it is known whether they belong to a partial result or to the final one.
+                // The retained snapshots do not count against the buffer capacity, because they are released by reading more data, not by the consumer.
+                for (SerializedPage page : pages) {
+                    snapshotMerger.addPage(client, page);
+                }
+                systemMemoryContext.setBytes(snapshotMerger.getRetainedBytes());
+                maxBufferRetainedSizeInBytes = Math.max(maxBufferRetainedSizeInBytes, snapshotMerger.getRetainedBytes());
+                offerMergedSnapshot();
+            }
+            else if (!pages.isEmpty()) {
                 pageBuffer.addAll(pages);
 
                 bufferRetainedSizeInBytes += pagesRetainedSizeInBytes;
@@ -407,6 +468,10 @@ public class ExchangeClient
     {
         requireNonNull(client, "client is null");
         completedClients.add(client);
+        if (snapshotMerger != null && !snapshotMerger.isFinished()) {
+            snapshotMerger.producerFinished(client);
+            offerMergedSnapshot();
+        }
         scheduleRequestIfNecessary();
     }
 
@@ -442,7 +507,7 @@ public class ExchangeClient
         {
             requireNonNull(client, "client is null");
             requireNonNull(pages, "pages is null");
-            return ExchangeClient.this.addPages(pages);
+            return ExchangeClient.this.addPages(client, pages);
         }
 
         @Override
