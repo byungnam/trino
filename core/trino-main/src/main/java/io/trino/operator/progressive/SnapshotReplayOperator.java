@@ -16,12 +16,16 @@ package io.trino.operator.progressive;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.execution.Lifespan;
 import io.trino.operator.DriverContext;
+import io.trino.operator.LocalPlannerAware;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.spi.Page;
 
 import javax.annotation.concurrent.GuardedBy;
+
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.operator.progressive.SnapshotBoundary.SNAPSHOT_ABORTED;
@@ -50,7 +54,7 @@ public class SnapshotReplayOperator
         implements Operator
 {
     public static class SnapshotReplayOperatorFactory
-            implements OperatorFactory
+            implements OperatorFactory, LocalPlannerAware
     {
         private final OperatorFactory delegate;
 
@@ -60,6 +64,8 @@ public class SnapshotReplayOperator
         private boolean noMoreOperators;
         @GuardedBy("this")
         private boolean delegateClosed;
+        @GuardedBy("this")
+        private final Set<Lifespan> finishedLifespans = new LinkedHashSet<>();
 
         public SnapshotReplayOperatorFactory(OperatorFactory delegate)
         {
@@ -69,6 +75,14 @@ public class SnapshotReplayOperator
         public OperatorFactory getDelegate()
         {
             return delegate;
+        }
+
+        @Override
+        public void localPlannerComplete()
+        {
+            if (delegate instanceof LocalPlannerAware) {
+                ((LocalPlannerAware) delegate).localPlannerComplete();
+            }
         }
 
         @Override
@@ -100,10 +114,11 @@ public class SnapshotReplayOperator
         }
 
         @Override
-        public void noMoreOperators(Lifespan lifespan)
+        public synchronized void noMoreOperators(Lifespan lifespan)
         {
             // The delegate may still be asked to create operators for new snapshots
-            // of already running drivers, so it is only closed in closeDelegateIfDone
+            // of already running drivers, so it is notified in closeDelegateIfDone
+            finishedLifespans.add(lifespan);
         }
 
         @GuardedBy("this")
@@ -112,6 +127,8 @@ public class SnapshotReplayOperator
             // the delegate factory must stay open as long as a new snapshot may require a new operator
             if (noMoreOperators && liveOperators == 0 && !delegateClosed) {
                 delegateClosed = true;
+                // e.g. a join releases the build side only when it is notified about every lifespan
+                finishedLifespans.forEach(delegate::noMoreOperators);
                 delegate.noMoreOperators();
             }
         }

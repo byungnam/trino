@@ -380,8 +380,8 @@ public class HashAggregationOperator
 
     /**
      * A snapshot is taken only between input pages, when new input has arrived since the previous snapshot
-     * and the snapshot interval has elapsed. The in-memory builder evaluates the final values without
-     * modifying the accumulator state, so aggregation simply continues after the snapshot.
+     * and the snapshot interval has elapsed. The in-memory builder evaluates the final values from a copy
+     * of the accumulator state, so aggregation simply continues after the snapshot.
      */
     private boolean shouldEmitSnapshot()
     {
@@ -555,7 +555,12 @@ public class HashAggregationOperator
                 return null;
             }
 
-            outputPages = aggregationBuilder.buildResult();
+            if (snapshotInProgress) {
+                outputPages = ((InMemoryHashAggregationBuilder) aggregationBuilder).buildSnapshot();
+            }
+            else {
+                outputPages = aggregationBuilder.buildResult();
+            }
         }
 
         if (!outputPages.process()) {

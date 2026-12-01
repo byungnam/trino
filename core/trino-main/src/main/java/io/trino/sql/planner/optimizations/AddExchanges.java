@@ -56,7 +56,6 @@ import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
-import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.PlanVisitor;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RowNumberNode;
@@ -138,11 +137,11 @@ public class AddExchanges
     {
         // Progressive execution: the aggregation producing snapshots (and thus everything above it) must run
         // on a single node, so that snapshots of different tasks do not have to be aligned
-        Optional<PlanNodeId> progressiveSnapshotSource = Optional.empty();
+        Optional<ProgressiveRegion> progressiveRegion = Optional.empty();
         if (isProgressiveExecutionEnabled(session)) {
-            progressiveSnapshotSource = ProgressiveExecutionAnalyzer.analyze(plan).map(ProgressiveRegion::getSnapshotSource);
+            progressiveRegion = ProgressiveExecutionAnalyzer.analyze(plan);
         }
-        PlanWithProperties result = plan.accept(new Rewriter(idAllocator, symbolAllocator, session, progressiveSnapshotSource), PreferredProperties.any());
+        PlanWithProperties result = plan.accept(new Rewriter(idAllocator, symbolAllocator, session, progressiveRegion), PreferredProperties.any());
         return result.getNode();
     }
 
@@ -157,11 +156,11 @@ public class AddExchanges
         private final boolean preferStreamingOperators;
         private final boolean redistributeWrites;
         private final boolean scaleWriters;
-        private final Optional<PlanNodeId> progressiveSnapshotSource;
+        private final Optional<ProgressiveRegion> progressiveRegion;
 
-        public Rewriter(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, Session session, Optional<PlanNodeId> progressiveSnapshotSource)
+        public Rewriter(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, Session session, Optional<ProgressiveRegion> progressiveRegion)
         {
-            this.progressiveSnapshotSource = requireNonNull(progressiveSnapshotSource, "progressiveSnapshotSource is null");
+            this.progressiveRegion = requireNonNull(progressiveRegion, "progressiveRegion is null");
             this.idAllocator = idAllocator;
             this.symbolAllocator = symbolAllocator;
             this.types = symbolAllocator.getTypes();
@@ -221,7 +220,7 @@ public class AddExchanges
             Set<Symbol> partitioningRequirement = ImmutableSet.copyOf(node.getGroupingKeys());
 
             boolean preferSingleNode = node.hasSingleNodeExecutionPreference(metadata) ||
-                    progressiveSnapshotSource.map(node.getId()::equals).orElse(false);
+                    progressiveRegion.map(region -> region.getSnapshotSource().equals(node.getId())).orElse(false);
             PreferredProperties preferredProperties = preferSingleNode ? PreferredProperties.undistributed() : PreferredProperties.any();
 
             if (!node.getGroupingKeys().isEmpty()) {
@@ -679,6 +678,15 @@ public class AddExchanges
                     .collect(toImmutableList());
 
             JoinNode.DistributionType distributionType = node.getDistributionType().orElseThrow(() -> new IllegalArgumentException("distributionType not yet set"));
+
+            if (progressiveRegion.isPresent() && progressiveRegion.get().contains(node.getId())) {
+                // Progressive execution: the probe side is a sequence of snapshots produced on a single node,
+                // so the join is executed on that node, with the complete build side gathered there
+                PlanWithProperties left = node.getLeft().accept(this, PreferredProperties.any());
+                if (left.getProperties().isSingleNode()) {
+                    return planReplicatedJoin(node, left);
+                }
+            }
 
             if (distributionType == JoinNode.DistributionType.REPLICATED) {
                 PlanWithProperties left = node.getLeft().accept(this, PreferredProperties.any());

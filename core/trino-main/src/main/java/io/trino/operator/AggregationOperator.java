@@ -204,7 +204,7 @@ public class AggregationOperator
             inputSinceLastSnapshot = false;
             lastSnapshotNanos = System.nanoTime();
             snapshotBoundaryPending = true;
-            return evaluate();
+            return evaluate(true);
         }
 
         if (state != State.HAS_OUTPUT) {
@@ -212,7 +212,7 @@ public class AggregationOperator
         }
 
         state = State.FINISHED;
-        return evaluate();
+        return evaluate(false);
     }
 
     private boolean shouldEmitSnapshot()
@@ -222,7 +222,7 @@ public class AggregationOperator
                 System.nanoTime() - lastSnapshotNanos >= snapshotIntervalNanos.getAsLong();
     }
 
-    private Page evaluate()
+    private Page evaluate(boolean snapshot)
     {
         // project results into output blocks
         List<Type> types = aggregates.stream().map(Aggregator::getType).collect(toImmutableList());
@@ -235,7 +235,12 @@ public class AggregationOperator
         for (int i = 0; i < aggregates.size(); i++) {
             Aggregator aggregator = aggregates.get(i);
             BlockBuilder blockBuilder = pageBuilder.getBlockBuilder(i);
-            aggregator.evaluate(blockBuilder);
+            if (snapshot) {
+                aggregator.evaluateSnapshot(blockBuilder);
+            }
+            else {
+                aggregator.evaluate(blockBuilder);
+            }
         }
 
         return pageBuilder.build();

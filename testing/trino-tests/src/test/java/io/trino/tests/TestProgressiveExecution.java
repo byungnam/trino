@@ -39,7 +39,8 @@ import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@Test(singleThreaded = true)
+// a query that is stuck must not block the build
+@Test(singleThreaded = true, timeOut = 15 * 60 * 1000)
 public class TestProgressiveExecution
         extends AbstractTestQueryFramework
 {
@@ -80,6 +81,109 @@ public class TestProgressiveExecution
         assertProgressive(
                 "SELECT n.name, count(*) c FROM tpch.sf1.orders o JOIN tpch.sf1.customer cu ON o.custkey = cu.custkey JOIN tpch.tiny.nation n ON cu.nationkey = n.nationkey GROUP BY n.name ORDER BY c DESC, n.name LIMIT 5",
                 true);
+    }
+
+    @Test
+    public void testAggregateFunctions()
+    {
+        // snapshots must not disturb the state of any kind of accumulator
+        assertProgressiveWithPartialResults(
+                "SELECT " +
+                        "count(*), count(comment), count_if(quantity > 25), " +
+                        "sum(orderkey), sum(CAST(quantity AS decimal(12, 2))), avg(partkey), " +
+                        "min(shipdate), max(shipdate), min(comment), max(comment), " +
+                        "bool_and(quantity > 0), bool_or(quantity > 49), every(linenumber < 8), " +
+                        "approx_distinct(suppkey), cardinality(approx_set(orderkey)), arbitrary(1), " +
+                        "min_by(comment, orderkey * 10 + linenumber), max_by(comment, orderkey * 10 + linenumber), " +
+                        "checksum(orderkey), bitwise_and_agg(linenumber), bitwise_or_agg(linenumber), " +
+                        "round(stddev(quantity), 4), round(variance(quantity), 4), round(corr(quantity, extendedprice), 6), " +
+                        "round(geometric_mean(quantity), 6), round(regr_slope(extendedprice, quantity), 4), " +
+                        "approx_percentile(linenumber, 0.5), max(orderkey, 3), min(orderkey, 3) " +
+                        "FROM tpch.sf1.lineitem",
+                false);
+        assertProgressiveWithPartialResults(
+                "SELECT returnflag, linestatus, " +
+                        "count(*), count(*) FILTER (WHERE quantity > 25), sum(orderkey), avg(partkey), " +
+                        "min(shipdate), max(comment), approx_distinct(suppkey), " +
+                        "histogram(linenumber), map_agg(linenumber, linenumber), " +
+                        "array_sort(array_agg(orderkey) FILTER (WHERE orderkey < 100)), " +
+                        "max_by(comment, orderkey * 10 + linenumber), round(stddev(quantity), 4), " +
+                        "approx_percentile(linenumber, 0.9), max(orderkey, 3) " +
+                        "FROM tpch.sf1.lineitem GROUP BY returnflag, linestatus",
+                false);
+        // many groups
+        assertProgressiveWithPartialResults(
+                "SELECT custkey, count(*), sum(CAST(totalprice AS decimal(12, 2))), min(orderdate), max(orderpriority), array_sort(array_agg(orderkey)) " +
+                        "FROM tpch.sf1.orders GROUP BY custkey",
+                false);
+        // SELECT DISTINCT is an aggregation
+        assertProgressiveWithPartialResults("SELECT DISTINCT shipmode, shipinstruct FROM tpch.sf1.lineitem", false);
+        // single DISTINCT aggregation is planned as two aggregations
+        assertProgressiveWithPartialResults("SELECT count(DISTINCT suppkey) FROM tpch.sf1.lineitem", false);
+    }
+
+    @Test
+    public void testJoinAfterAggregation()
+    {
+        @Language("SQL") String ordersPerCustomer = "(SELECT custkey, count(*) c, sum(CAST(totalprice AS decimal(12, 2))) total FROM tpch.sf1.orders GROUP BY custkey)";
+        @Language("SQL") String ordersPerNation = "(SELECT cu.nationkey, count(*) c FROM tpch.sf1.orders o JOIN tpch.sf1.customer cu ON o.custkey = cu.custkey GROUP BY cu.nationkey)";
+
+        // every snapshot of the aggregation is joined with the complete other side of the join
+        assertProgressiveWithPartialResults(
+                "SELECT n.name, t.c FROM " + ordersPerNation + " t JOIN tpch.tiny.nation n ON t.nationkey = n.nationkey",
+                false);
+        assertProgressiveWithPartialResults(
+                "SELECT n.name, t.c FROM tpch.tiny.nation n JOIN " + ordersPerNation + " t ON t.nationkey = n.nationkey",
+                false);
+        assertProgressiveWithPartialResults(
+                "SELECT n.name, r.name, t.c FROM " + ordersPerNation + " t, tpch.tiny.nation n, tpch.tiny.region r " +
+                        "WHERE t.nationkey = n.nationkey AND n.regionkey = r.regionkey ORDER BY t.c DESC, n.name LIMIT 10",
+                true);
+        // outer joins preserving the rows of the aggregation
+        assertProgressiveWithPartialResults(
+                "SELECT t.nationkey, t.c, n.name FROM " + ordersPerNation + " t LEFT JOIN tpch.tiny.nation n ON t.nationkey = n.nationkey AND n.regionkey = 1",
+                false);
+        assertProgressiveWithPartialResults(
+                "SELECT t.nationkey, t.c, n.name FROM tpch.tiny.nation n RIGHT JOIN " + ordersPerNation + " t ON t.nationkey = n.nationkey AND n.regionkey = 1",
+                false);
+        // aggregation of the join result
+        assertProgressiveWithPartialResults(
+                "SELECT n.regionkey, sum(t.c), count(*) FROM " + ordersPerNation + " t JOIN tpch.tiny.nation n ON t.nationkey = n.nationkey GROUP BY n.regionkey",
+                false);
+        // join with a bigger table
+        assertProgressiveWithPartialResults(
+                "SELECT cu.name, t.c, t.total FROM " + ordersPerCustomer + " t JOIN tpch.sf1.customer cu ON t.custkey = cu.custkey ORDER BY t.total DESC, cu.name LIMIT 20",
+                true);
+        // cross join and scalar subquery
+        assertProgressiveWithPartialResults(
+                "SELECT a.c, b.c FROM (SELECT count(*) c FROM tpch.sf1.lineitem) a CROSS JOIN (SELECT count(*) c FROM tpch.tiny.nation) b",
+                false);
+        assertProgressiveWithPartialResults(
+                "SELECT shipmode, count(*) * 100.0 / (SELECT count(*) FROM tpch.tiny.lineitem) FROM tpch.sf1.lineitem GROUP BY shipmode",
+                false);
+
+        // Outer joins preserving the rows of the other side are not progressive: the unmatched rows are produced only at the end
+        assertProgressive(
+                "SELECT n.name, t.c FROM " + ordersPerNation + " t RIGHT JOIN tpch.tiny.nation n ON t.nationkey = n.nationkey AND t.c > 60000",
+                false);
+        assertProgressive(
+                "SELECT n.name, t.c FROM " + ordersPerNation + " t FULL JOIN tpch.tiny.nation n ON t.nationkey = n.nationkey AND t.c > 60000",
+                false);
+    }
+
+    @Test
+    public void testWindowAfterAggregation()
+    {
+        assertProgressiveWithPartialResults(
+                "SELECT shipmode, c, rank() OVER (ORDER BY c DESC), sum(c) OVER () " +
+                        "FROM (SELECT shipmode, count(*) c FROM tpch.sf1.lineitem GROUP BY shipmode)",
+                false);
+        assertProgressiveWithPartialResults(
+                "SELECT * FROM (" +
+                        "SELECT returnflag, shipmode, c, row_number() OVER (PARTITION BY returnflag ORDER BY c DESC, shipmode) rn " +
+                        "FROM (SELECT returnflag, shipmode, count(*) c FROM tpch.sf1.lineitem GROUP BY returnflag, shipmode)) " +
+                        "WHERE rn <= 2",
+                false);
     }
 
     @Test
@@ -141,8 +245,6 @@ public class TestProgressiveExecution
     {
         // no aggregation
         assertThat(executeProgressive("SELECT name FROM tpch.tiny.nation WHERE nationkey < 5")).hasSize(1);
-        // aggregation is not the last blocking computation of the query
-        assertProgressive("SELECT n.name, t.c FROM (SELECT nationkey, count(*) c FROM tpch.tiny.customer GROUP BY nationkey) t JOIN tpch.tiny.nation n ON t.nationkey = n.nationkey", false);
         assertProgressive("SELECT count(DISTINCT custkey) FROM tpch.tiny.orders", false);
         assertProgressive("SELECT orderstatus, count(*) FROM tpch.tiny.orders GROUP BY ROLLUP (orderstatus)", false);
     }
@@ -157,6 +259,15 @@ public class TestProgressiveExecution
         else {
             assertEqualsIgnoreOrder(actual.getMaterializedRows(), expected.getMaterializedRows());
         }
+    }
+
+    /**
+     * Verifies also that the query returns partial results.
+     */
+    private void assertProgressiveWithPartialResults(@Language("SQL") String sql, boolean ordered)
+    {
+        assertProgressive(sql, ordered);
+        assertThat(executeProgressive(sql).size()).as("number of snapshots of: " + sql).isGreaterThan(1);
     }
 
     /**

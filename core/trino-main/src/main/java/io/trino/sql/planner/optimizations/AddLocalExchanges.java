@@ -152,6 +152,7 @@ public class AddLocalExchanges
 
         private PlanWithProperties planProgressive(PlanNode node)
         {
+            checkArgument(node.getSources().size() == 1, "unexpected node with multiple sources: %s", node);
             if (node instanceof OutputNode) {
                 return planAndEnforceChildren(node, singleStream().withOrderSensitivity(), singleStream().withOrderSensitivity());
             }
@@ -374,6 +375,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitEnforceSingleRow(EnforceSingleRowNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             return planAndEnforceChildren(node, singleStream(), defaultParallelism(session));
         }
 
@@ -441,6 +446,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitWindow(WindowNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             StreamPreferredProperties childRequirements = parentPreferences
                     .constrainTo(node.getSource().getOutputSymbols())
                     .withDefaultParallelism(session)
@@ -489,6 +498,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitMarkDistinct(MarkDistinctNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             // mark distinct requires that all data partitioned
             StreamPreferredProperties childRequirements = parentPreferences
                     .constrainTo(node.getSource().getOutputSymbols())
@@ -562,6 +575,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitRowNumber(RowNumberNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             StreamPreferredProperties requiredProperties;
             if (node.isOrderSensitive()) {
                 // for an order sensitive RowNumberNode pass the orderSensitive context
@@ -577,6 +594,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitTopNRanking(TopNRankingNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             StreamPreferredProperties requiredProperties = parentPreferences.withDefaultParallelism(session);
 
             // final topN ranking requires that all data be partitioned
@@ -712,10 +733,18 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitJoin(JoinNode node, StreamPreferredProperties parentPreferences)
         {
-            PlanWithProperties probe = planAndEnforce(
-                    node.getLeft(),
-                    defaultParallelism(session),
-                    parentPreferences.constrainTo(node.getLeft().getOutputSymbols()).withDefaultParallelism(session));
+            boolean progressive = isProgressive(node);
+            PlanWithProperties probe;
+            if (progressive) {
+                // the probe side is a sequence of snapshots, which must not be interleaved
+                probe = planAndEnforce(node.getLeft(), singleStream(), singleStream());
+            }
+            else {
+                probe = planAndEnforce(
+                        node.getLeft(),
+                        defaultParallelism(session),
+                        parentPreferences.constrainTo(node.getLeft().getOutputSymbols()).withDefaultParallelism(session));
+            }
 
             if (isSpillEnabled(session)) {
                 if (probe.getProperties().getDistribution() != FIXED) {

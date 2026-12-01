@@ -33,12 +33,14 @@ import io.trino.operator.aggregation.GroupedAccumulator;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.JoinCompiler;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.type.BlockTypeOperators;
 import it.unimi.dsi.fastutil.ints.AbstractIntIterator;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntIterator;
 import it.unimi.dsi.fastutil.ints.IntIterators;
 
@@ -48,6 +50,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.SystemSessionProperties.isDictionaryAggregationEnabled;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -249,6 +252,42 @@ public class InMemoryHashAggregationBuilder
         return buildResult(consecutiveGroupIds());
     }
 
+    /**
+     * Outputs the current final values of all the groups without modifying the state of the aggregation,
+     * so that the aggregation can continue afterwards. This is used by progressive execution.
+     * <p>
+     * Producing the final value may destroy the state of an accumulator (e.g. {@code max(x, n)} empties its heap),
+     * so the final values are produced from a copy of the state.
+     */
+    public WorkProcessor<Page> buildSnapshot()
+    {
+        checkState(!partial, "snapshots are supported only for the final aggregation step");
+        IntIterator groupIds = consecutiveGroupIds();
+        PageBuilder pageBuilder = new PageBuilder(buildTypes());
+        IntArrayList pageGroupIds = new IntArrayList();
+        return WorkProcessor.create(() -> {
+            if (!groupIds.hasNext()) {
+                return ProcessState.finished();
+            }
+
+            pageBuilder.reset();
+            pageGroupIds.clear();
+
+            List<Type> types = groupByHash.getTypes();
+            while (!pageBuilder.isFull() && groupIds.hasNext()) {
+                int groupId = groupIds.nextInt();
+                groupByHash.appendValuesTo(groupId, pageBuilder, 0);
+                pageBuilder.declarePosition();
+                pageGroupIds.add(groupId);
+            }
+            for (int i = 0; i < aggregators.size(); i++) {
+                aggregators.get(i).evaluateSnapshot(pageGroupIds, pageBuilder.getBlockBuilder(types.size() + i));
+            }
+
+            return ProcessState.ofResult(pageBuilder.build());
+        });
+    }
+
     public WorkProcessor<Page> buildHashSortedResult()
     {
         return buildResult(hashSortedGroupIds());
@@ -343,12 +382,14 @@ public class InMemoryHashAggregationBuilder
 
     private static class Aggregator
     {
+        private final AccumulatorFactory accumulatorFactory;
         private final GroupedAccumulator aggregation;
         private AggregationNode.Step step;
         private final int intermediateChannel;
 
         private Aggregator(AccumulatorFactory accumulatorFactory, AggregationNode.Step step, Optional<Integer> overwriteIntermediateChannel)
         {
+            this.accumulatorFactory = accumulatorFactory;
             if (step.isInputRaw()) {
                 this.intermediateChannel = -1;
                 this.aggregation = accumulatorFactory.createGroupedAccumulator();
@@ -402,6 +443,26 @@ public class InMemoryHashAggregationBuilder
             }
             else {
                 aggregation.evaluateFinal(groupId, output);
+            }
+        }
+
+        /**
+         * Outputs the final values of the groups without modifying the state of the aggregation.
+         */
+        public void evaluateSnapshot(IntArrayList groupIds, BlockBuilder output)
+        {
+            int groupCount = groupIds.size();
+            BlockBuilder intermediate = aggregation.getIntermediateType().createBlockBuilder(null, groupCount);
+            long[] copyGroupIds = new long[groupCount];
+            for (int i = 0; i < groupCount; i++) {
+                aggregation.evaluateIntermediate(groupIds.getInt(i), intermediate);
+                copyGroupIds[i] = i;
+            }
+
+            GroupedAccumulator copy = accumulatorFactory.createGroupedIntermediateAccumulator();
+            copy.addIntermediate(new GroupByIdBlock(groupCount, new LongArrayBlock(groupCount, Optional.empty(), copyGroupIds)), intermediate.build());
+            for (int i = 0; i < groupCount; i++) {
+                copy.evaluateFinal(i, output);
             }
         }
 

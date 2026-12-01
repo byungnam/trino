@@ -26,10 +26,12 @@ class Aggregator
 {
     private final Accumulator aggregation;
     private final AggregationNode.Step step;
+    private final AccumulatorFactory accumulatorFactory;
     private final int intermediateChannel;
 
     Aggregator(AccumulatorFactory accumulatorFactory, AggregationNode.Step step)
     {
+        this.accumulatorFactory = accumulatorFactory;
         if (step.isInputRaw()) {
             intermediateChannel = -1;
             aggregation = accumulatorFactory.createAccumulator();
@@ -70,6 +72,21 @@ class Aggregator
         else {
             aggregation.evaluateFinal(blockBuilder);
         }
+    }
+
+    /**
+     * Outputs the current final value without modifying the state of the aggregation, so that the aggregation
+     * can continue afterwards. Producing the final value may destroy the state of an accumulator
+     * (e.g. {@code max(x, n)} empties its heap), so the final value is produced from a copy of the state.
+     */
+    public void evaluateSnapshot(BlockBuilder blockBuilder)
+    {
+        BlockBuilder intermediate = aggregation.getIntermediateType().createBlockBuilder(null, 1);
+        aggregation.evaluateIntermediate(intermediate);
+
+        Accumulator copy = accumulatorFactory.createIntermediateAccumulator();
+        copy.addIntermediate(intermediate.build());
+        copy.evaluateFinal(blockBuilder);
     }
 
     public long getEstimatedSize()
