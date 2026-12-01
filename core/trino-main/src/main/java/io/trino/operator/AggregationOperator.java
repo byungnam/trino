@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.units.Duration;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.spi.Page;
@@ -24,10 +25,15 @@ import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalLong;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.operator.progressive.SnapshotBoundary.SNAPSHOT_BOUNDARY;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /**
  * Group input data and produce a single block for each sequence of identical values.
@@ -43,6 +49,7 @@ public class AggregationOperator
         private final Step step;
         private final List<AccumulatorFactory> accumulatorFactories;
         private final boolean useSystemMemory;
+        private Optional<Duration> progressiveSnapshotInterval = Optional.empty();
         private boolean closed;
 
         public AggregationOperatorFactory(int operatorId, PlanNodeId planNodeId, Step step, List<AccumulatorFactory> accumulatorFactories, boolean useSystemMemory)
@@ -54,12 +61,26 @@ public class AggregationOperator
             this.useSystemMemory = useSystemMemory;
         }
 
+        /**
+         * Makes operators created by this factory periodically emit a snapshot of the current
+         * aggregation result (followed by a snapshot boundary) while input is still being consumed.
+         * Must be called before the first operator is created.
+         */
+        public AggregationOperatorFactory withProgressiveSnapshots(Duration snapshotInterval)
+        {
+            checkArgument(!step.isOutputPartial(), "progressive snapshots are supported only for the final aggregation step");
+            this.progressiveSnapshotInterval = Optional.of(requireNonNull(snapshotInterval, "snapshotInterval is null"));
+            return this;
+        }
+
         @Override
         public Operator createOperator(DriverContext driverContext)
         {
             checkState(!closed, "Factory is already closed");
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, AggregationOperator.class.getSimpleName());
-            return new AggregationOperator(operatorContext, step, accumulatorFactories, useSystemMemory);
+            AggregationOperator operator = new AggregationOperator(operatorContext, step, accumulatorFactories, useSystemMemory);
+            progressiveSnapshotInterval.ifPresent(interval -> operator.snapshotIntervalNanos = OptionalLong.of(interval.roundTo(NANOSECONDS)));
+            return operator;
         }
 
         @Override
@@ -71,7 +92,9 @@ public class AggregationOperator
         @Override
         public OperatorFactory duplicate()
         {
-            return new AggregationOperatorFactory(operatorId, planNodeId, step, accumulatorFactories, useSystemMemory);
+            AggregationOperatorFactory duplicate = new AggregationOperatorFactory(operatorId, planNodeId, step, accumulatorFactories, useSystemMemory);
+            progressiveSnapshotInterval.ifPresent(duplicate::withProgressiveSnapshots);
+            return duplicate;
         }
     }
 
@@ -89,6 +112,12 @@ public class AggregationOperator
     private final boolean useSystemMemory;
 
     private State state = State.NEEDS_INPUT;
+
+    // progressive execution
+    private OptionalLong snapshotIntervalNanos = OptionalLong.empty();
+    private long lastSnapshotNanos = System.nanoTime();
+    private boolean inputSinceLastSnapshot;
+    private boolean snapshotBoundaryPending;
 
     public AggregationOperator(OperatorContext operatorContext, Step step, List<AccumulatorFactory> accumulatorFactories, boolean useSystemMemory)
     {
@@ -138,7 +167,7 @@ public class AggregationOperator
     @Override
     public boolean needsInput()
     {
-        return state == State.NEEDS_INPUT;
+        return state == State.NEEDS_INPUT && !snapshotBoundaryPending;
     }
 
     @Override
@@ -146,6 +175,7 @@ public class AggregationOperator
     {
         checkState(needsInput(), "Operator is already finishing");
         requireNonNull(page, "page is null");
+        inputSinceLastSnapshot = true;
 
         long memorySize = 0;
         for (Aggregator aggregate : aggregates) {
@@ -163,14 +193,41 @@ public class AggregationOperator
     @Override
     public Page getOutput()
     {
+        if (snapshotBoundaryPending) {
+            // the snapshot is complete; whatever is produced from now on replaces it
+            snapshotBoundaryPending = false;
+            return SNAPSHOT_BOUNDARY;
+        }
+
+        if (state == State.NEEDS_INPUT && shouldEmitSnapshot()) {
+            // progressive execution: output the current state of the aggregation, but keep aggregating
+            inputSinceLastSnapshot = false;
+            lastSnapshotNanos = System.nanoTime();
+            snapshotBoundaryPending = true;
+            return evaluate();
+        }
+
         if (state != State.HAS_OUTPUT) {
             return null;
         }
 
+        state = State.FINISHED;
+        return evaluate();
+    }
+
+    private boolean shouldEmitSnapshot()
+    {
+        return snapshotIntervalNanos.isPresent() &&
+                inputSinceLastSnapshot &&
+                System.nanoTime() - lastSnapshotNanos >= snapshotIntervalNanos.getAsLong();
+    }
+
+    private Page evaluate()
+    {
         // project results into output blocks
         List<Type> types = aggregates.stream().map(Aggregator::getType).collect(toImmutableList());
 
-        // output page will only be constructed once,
+        // output page is constructed rarely,
         // so a new PageBuilder is constructed (instead of using PageBuilder.reset)
         PageBuilder pageBuilder = new PageBuilder(1, types);
 
@@ -181,7 +238,6 @@ public class AggregationOperator
             aggregator.evaluate(blockBuilder);
         }
 
-        state = State.FINISHED;
         return pageBuilder.build();
     }
 }

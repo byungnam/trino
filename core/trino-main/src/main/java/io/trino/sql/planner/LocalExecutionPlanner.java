@@ -29,6 +29,7 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.execution.DynamicFilterConfig;
@@ -115,6 +116,7 @@ import io.trino.operator.index.IndexBuildDriverFactoryProvider;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexLookupSourceFactory;
 import io.trino.operator.index.IndexSourceOperator;
+import io.trino.operator.progressive.SnapshotReplayOperator.SnapshotReplayOperatorFactory;
 import io.trino.operator.project.CursorProcessor;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.window.FrameInfo;
@@ -147,6 +149,7 @@ import io.trino.sql.gen.JoinFilterFunctionCompiler;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer.ProgressiveRegion;
 import io.trino.sql.planner.optimizations.IndexJoinOptimizer;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
@@ -221,6 +224,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -235,17 +239,20 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.concat;
+import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Range.closedOpen;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.trino.SystemSessionProperties.getAggregationOperatorUnspillMemoryLimit;
 import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageRowCount;
 import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageSize;
+import static io.trino.SystemSessionProperties.getProgressiveSnapshotInterval;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.getTaskWriterCount;
 import static io.trino.SystemSessionProperties.isEnableLargeDynamicFilters;
 import static io.trino.SystemSessionProperties.isExchangeCompressionEnabled;
 import static io.trino.SystemSessionProperties.isLateMaterializationEnabled;
+import static io.trino.SystemSessionProperties.isProgressiveExecutionEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.SystemSessionProperties.isSpillOrderBy;
 import static io.trino.SystemSessionProperties.isSpillWindowOperator;
@@ -483,7 +490,14 @@ public class LocalExecutionPlanner
         Session session = taskContext.getSession();
         LocalExecutionPlanContext context = new LocalExecutionPlanContext(taskContext, metadata, typeOperators, types);
 
-        PhysicalOperation physicalOperation = plan.accept(new Visitor(session, stageExecutionDescriptor), context);
+        // Progressive execution is possible only when the snapshots are delivered to the client,
+        // i.e. in the fragment producing the query output
+        Optional<PlanNodeId> progressiveSnapshotSource = Optional.empty();
+        if (isProgressiveExecutionEnabled(session) && outputOperatorFactory instanceof TaskOutputFactory) {
+            progressiveSnapshotSource = ProgressiveExecutionAnalyzer.analyze(plan).map(ProgressiveRegion::getSnapshotSource);
+        }
+
+        PhysicalOperation physicalOperation = plan.accept(new Visitor(session, stageExecutionDescriptor, progressiveSnapshotSource), context);
 
         Function<Page, Page> pagePreprocessor = enforceLayoutProcessor(outputLayout, physicalOperation.getLayout());
 
@@ -529,6 +543,9 @@ public class LocalExecutionPlanner
         // this is shared with all subContexts
         private final AtomicInteger nextPipelineId;
 
+        // the operator factory producing progressive execution snapshots, if any; shared with all subContexts
+        private final AtomicReference<OperatorFactory> progressiveSnapshotSource;
+
         private int nextOperatorId;
         private boolean inputDriver = true;
         private OptionalInt driverInstanceCount = OptionalInt.empty();
@@ -541,7 +558,8 @@ public class LocalExecutionPlanner
                     new ArrayList<>(),
                     Optional.empty(),
                     new LocalDynamicFiltersCollector(metadata, typeOperators, taskContext.getSession()),
-                    new AtomicInteger(0));
+                    new AtomicInteger(0),
+                    new AtomicReference<>());
         }
 
         private LocalExecutionPlanContext(
@@ -550,8 +568,10 @@ public class LocalExecutionPlanner
                 List<DriverFactory> driverFactories,
                 Optional<IndexSourceContext> indexSourceContext,
                 LocalDynamicFiltersCollector dynamicFiltersCollector,
-                AtomicInteger nextPipelineId)
+                AtomicInteger nextPipelineId,
+                AtomicReference<OperatorFactory> progressiveSnapshotSource)
         {
+            this.progressiveSnapshotSource = progressiveSnapshotSource;
             this.taskContext = taskContext;
             this.types = types;
             this.driverFactories = driverFactories;
@@ -565,6 +585,7 @@ public class LocalExecutionPlanner
             List<OperatorFactory> operatorFactories = physicalOperation.getOperatorFactories();
             validateFirstOperatorFactory(inputDriver, operatorFactories.get(0), physicalOperation.getPipelineExecutionStrategy());
             addLookupOuterDrivers(outputDriver, operatorFactories);
+            operatorFactories = handleProgressiveSnapshots(outputDriver, operatorFactories);
             if (isLateMaterializationEnabled(taskContext.getSession())) {
                 operatorFactories = handleLateMaterialization(operatorFactories);
             }
@@ -684,12 +705,48 @@ public class LocalExecutionPlanner
         public LocalExecutionPlanContext createSubContext()
         {
             checkState(indexSourceContext.isEmpty(), "index build plan cannot have sub-contexts");
-            return new LocalExecutionPlanContext(taskContext, types, driverFactories, indexSourceContext, dynamicFiltersCollector, nextPipelineId);
+            return new LocalExecutionPlanContext(taskContext, types, driverFactories, indexSourceContext, dynamicFiltersCollector, nextPipelineId, progressiveSnapshotSource);
         }
 
         public LocalExecutionPlanContext createIndexSourceSubContext(IndexSourceContext indexSourceContext)
         {
-            return new LocalExecutionPlanContext(taskContext, types, driverFactories, Optional.of(indexSourceContext), dynamicFiltersCollector, nextPipelineId);
+            return new LocalExecutionPlanContext(taskContext, types, driverFactories, Optional.of(indexSourceContext), dynamicFiltersCollector, nextPipelineId, progressiveSnapshotSource);
+        }
+
+        private void setProgressiveSnapshotSource(OperatorFactory operatorFactory)
+        {
+            checkState(progressiveSnapshotSource.compareAndSet(null, operatorFactory), "progressive snapshot source is already set");
+        }
+
+        /**
+         * Progressive execution: operators following the snapshot source in a pipeline receive a sequence of snapshots
+         * instead of a single stream of rows. They are wrapped, so that each snapshot is processed by a fresh operator instance.
+         * The output operator is not wrapped, because it forwards the snapshot boundaries to the client.
+         */
+        private List<OperatorFactory> handleProgressiveSnapshots(boolean outputDriver, List<OperatorFactory> operatorFactories)
+        {
+            OperatorFactory snapshotSource = progressiveSnapshotSource.get();
+            if (snapshotSource == null) {
+                return operatorFactories;
+            }
+            int sourceIndex = operatorFactories.indexOf(snapshotSource);
+            if (sourceIndex < 0) {
+                return operatorFactories;
+            }
+            // guaranteed by ProgressiveExecutionAnalyzer: the snapshot source is followed only by replayable operators and the task output
+            verify(outputDriver, "progressive snapshot source must be in the output pipeline");
+
+            ImmutableList.Builder<OperatorFactory> result = ImmutableList.builder();
+            for (int i = 0; i < operatorFactories.size(); i++) {
+                OperatorFactory operatorFactory = operatorFactories.get(i);
+                if (i > sourceIndex && i < operatorFactories.size() - 1) {
+                    result.add(new SnapshotReplayOperatorFactory(operatorFactory));
+                }
+                else {
+                    result.add(operatorFactory);
+                }
+            }
+            return result.build();
         }
 
         public OptionalInt getDriverInstanceCount()
@@ -756,11 +813,18 @@ public class LocalExecutionPlanner
     {
         private final Session session;
         private final StageExecutionDescriptor stageExecutionDescriptor;
+        private final Optional<PlanNodeId> progressiveSnapshotSource;
 
         private Visitor(Session session, StageExecutionDescriptor stageExecutionDescriptor)
         {
+            this(session, stageExecutionDescriptor, Optional.empty());
+        }
+
+        private Visitor(Session session, StageExecutionDescriptor stageExecutionDescriptor, Optional<PlanNodeId> progressiveSnapshotSource)
+        {
             this.session = session;
             this.stageExecutionDescriptor = stageExecutionDescriptor;
+            this.progressiveSnapshotSource = requireNonNull(progressiveSnapshotSource, "progressiveSnapshotSource is null");
         }
 
         @Override
@@ -1210,13 +1274,54 @@ public class LocalExecutionPlanner
             PhysicalOperation source = node.getSource().accept(this, context);
 
             if (node.getGroupingKeys().isEmpty()) {
-                return planGlobalAggregation(node, source, context);
+                PhysicalOperation operation = planGlobalAggregation(node, source, context);
+                enableProgressiveSnapshots(node, operation, source, context);
+                return operation;
             }
 
             boolean spillEnabled = isSpillEnabled(session);
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
-            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+            PhysicalOperation operation = planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+            enableProgressiveSnapshots(node, operation, source, context);
+            return operation;
+        }
+
+        /**
+         * Progressive execution: make the aggregation selected by {@link ProgressiveExecutionAnalyzer} output snapshots of its
+         * current result. All the operators that follow it in the pipeline are then re-evaluated for every snapshot
+         * (see {@link LocalExecutionPlanContext#addDriverFactory}).
+         */
+        private void enableProgressiveSnapshots(AggregationNode node, PhysicalOperation operation, PhysicalOperation source, LocalExecutionPlanContext context)
+        {
+            if (progressiveSnapshotSource.isEmpty() || !progressiveSnapshotSource.get().equals(node.getId())) {
+                return;
+            }
+
+            // Snapshots of multiple drivers would be interleaved, so the aggregation must be executed by exactly one driver
+            // reading from an exchange. The planner arranges that, but the feature is simply not used when it could not.
+            List<OperatorFactory> sourceFactories = source.getOperatorFactories();
+            OperatorFactory pipelineSource = sourceFactories.get(0);
+            boolean singleDriver = context.getDriverInstanceCount().equals(OptionalInt.of(1)) &&
+                    (pipelineSource instanceof LocalExchangeSourceOperatorFactory || pipelineSource instanceof ExchangeOperatorFactory) &&
+                    sourceFactories.stream().noneMatch(JoinOperatorFactory.class::isInstance);
+            if (!singleDriver) {
+                return;
+            }
+
+            Duration snapshotInterval = getProgressiveSnapshotInterval(session);
+            OperatorFactory operatorFactory = getLast(operation.getOperatorFactories());
+            if (operatorFactory instanceof AggregationOperatorFactory) {
+                ((AggregationOperatorFactory) operatorFactory).withProgressiveSnapshots(snapshotInterval);
+            }
+            else if (operatorFactory instanceof HashAggregationOperatorFactory) {
+                ((HashAggregationOperatorFactory) operatorFactory).withProgressiveSnapshots(snapshotInterval);
+            }
+            else {
+                // e.g. streaming aggregation
+                return;
+            }
+            context.setProgressiveSnapshotSource(operatorFactory);
         }
 
         @Override

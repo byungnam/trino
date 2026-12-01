@@ -118,6 +118,18 @@ public class DriverContext
         return operatorContext;
     }
 
+    /**
+     * Destroys and unregisters an operator context, so that a new operator can be created
+     * for the same operator id. This is used by progressive execution, which re-creates
+     * operators for every snapshot.
+     */
+    public void destroyOperatorContext(OperatorContext operatorContext)
+    {
+        requireNonNull(operatorContext, "operatorContext is null");
+        operatorContext.destroy();
+        operatorContexts.remove(operatorContext);
+    }
+
     public List<OperatorContext> getOperatorContexts()
     {
         return ImmutableList.copyOf(operatorContexts);

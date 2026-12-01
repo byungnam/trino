@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.function.Function;
 
 import static io.trino.execution.buffer.PageSplitterUtil.splitPage;
+import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.util.Objects.requireNonNull;
 
@@ -134,6 +135,12 @@ public class TaskOutputOperator
     }
 
     @Override
+    public boolean acceptsSnapshotBoundary()
+    {
+        return true;
+    }
+
+    @Override
     public boolean needsInput()
     {
         return !finished && isBlocked().isDone();
@@ -143,6 +150,13 @@ public class TaskOutputOperator
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
+        if (isSnapshotBoundary(page)) {
+            // progressive execution: forward the boundary to the consumer of the task output
+            try (PagesSerde.PagesSerdeContext context = serde.newContext()) {
+                outputBuffer.enqueue(ImmutableList.of(serde.serialize(context, page)));
+            }
+            return;
+        }
         if (page.getPositionCount() == 0) {
             return;
         }

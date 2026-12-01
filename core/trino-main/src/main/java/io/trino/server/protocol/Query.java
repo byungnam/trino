@@ -98,7 +98,9 @@ import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addTimeout;
 import static io.trino.SystemSessionProperties.isExchangeCompressionEnabled;
+import static io.trino.SystemSessionProperties.isProgressiveExecutionEnabled;
 import static io.trino.execution.QueryState.FAILED;
+import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static io.trino.server.protocol.QueryResultRows.queryResultRowsBuilder;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
@@ -131,6 +133,15 @@ class Query
 
     private final PagesSerde serde;
     private final boolean supportsParametricDateTime;
+
+    // progressive execution: the query result is returned as a sequence of snapshots, each replacing the previous ones
+    private final boolean progressiveExecution;
+
+    @GuardedBy("this")
+    private long resultSnapshotId;
+
+    @GuardedBy("this")
+    private boolean resultSnapshotComplete;
 
     @GuardedBy("this")
     private OptionalLong nextToken = OptionalLong.of(0);
@@ -227,6 +238,7 @@ class Query
 
         this.queryId = session.getQueryId();
         this.session = session;
+        this.progressiveExecution = isProgressiveExecutionEnabled(session);
         this.slug = slug;
         this.exchangeClient = exchangeClient;
         this.resultsProcessorExecutor = resultsProcessorExecutor;
@@ -480,7 +492,15 @@ class Query
                 toQueryError(queryInfo, typeSerializationException),
                 mappedCopy(queryInfo.getWarnings(), Query::toClientWarning),
                 queryInfo.getUpdateType(),
-                updateCount);
+                updateCount,
+                progressiveExecution ? resultSnapshotId : null,
+                resultSnapshotComplete);
+
+        if (resultSnapshotComplete) {
+            // the data returned from now on belongs to the next snapshot
+            resultSnapshotId++;
+            resultSnapshotComplete = false;
+        }
 
         // cache the new result
         lastToken = token;
@@ -518,6 +538,12 @@ class Query
                 }
 
                 Page page = serde.deserialize(context, serializedPage);
+                if (isSnapshotBoundary(page)) {
+                    // Progressive execution: the rows returned so far form a complete partial result.
+                    // The rows that follow replace it, so they must not be returned in the same response.
+                    resultSnapshotComplete = true;
+                    break;
+                }
                 bytes += page.getLogicalSizeInBytes();
                 resultBuilder.addPage(page);
             }

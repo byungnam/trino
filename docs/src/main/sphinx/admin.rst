@@ -14,4 +14,5 @@ Administration
     admin/session-property-managers
     admin/dist-sort
     admin/dynamic-filtering
+    admin/progressive-execution
     admin/graceful-shutdown

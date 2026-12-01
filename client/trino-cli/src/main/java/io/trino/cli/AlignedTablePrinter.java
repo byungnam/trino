@@ -87,6 +87,24 @@ public class AlignedTablePrinter
     }
 
     @Override
+    public boolean supportsPartialResults()
+    {
+        return true;
+    }
+
+    @Override
+    public void finishPartialResult(long snapshotId)
+            throws IOException
+    {
+        printRows(ImmutableList.of(), false);
+        writer.append(format("(partial result #%s: %s row%s)%n%n", snapshotId + 1, rowCount, (rowCount != 1) ? "s" : ""));
+        writer.flush();
+        // the next result starts a new table
+        headerOutput = false;
+        rowCount = 0;
+    }
+
+    @Override
     public void printRows(List<List<?>> rows, boolean complete)
             throws IOException
     {

@@ -46,6 +46,7 @@ import static io.trino.spi.session.PropertyMetadata.stringProperty;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.lang.Math.min;
 import static java.lang.String.format;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class SystemSessionProperties
 {
@@ -104,6 +105,8 @@ public final class SystemSessionProperties
     public static final String FILTER_AND_PROJECT_MIN_OUTPUT_PAGE_SIZE = "filter_and_project_min_output_page_size";
     public static final String FILTER_AND_PROJECT_MIN_OUTPUT_PAGE_ROW_COUNT = "filter_and_project_min_output_page_row_count";
     public static final String DISTRIBUTED_SORT = "distributed_sort";
+    public static final String PROGRESSIVE_EXECUTION_ENABLED = "progressive_execution_enabled";
+    public static final String PROGRESSIVE_SNAPSHOT_INTERVAL = "progressive_snapshot_interval";
     public static final String MAX_RECURSION_DEPTH = "max_recursion_depth";
     public static final String USE_MARK_DISTINCT = "use_mark_distinct";
     public static final String PREFER_PARTIAL_AGGREGATION = "prefer_partial_aggregation";
@@ -446,6 +449,16 @@ public final class SystemSessionProperties
                         DISTRIBUTED_SORT,
                         "Parallelize sort across multiple nodes",
                         featuresConfig.isDistributedSortEnabled(),
+                        false),
+                booleanProperty(
+                        PROGRESSIVE_EXECUTION_ENABLED,
+                        "Experimental: Return partial results of aggregation queries while the query is still running, and refine them until the final result is produced",
+                        false,
+                        false),
+                durationProperty(
+                        PROGRESSIVE_SNAPSHOT_INTERVAL,
+                        "Experimental: Minimum interval between partial results produced by progressive execution",
+                        new Duration(1, SECONDS),
                         false),
                 new PropertyMetadata<>(
                         MAX_RECURSION_DEPTH,
@@ -914,6 +927,16 @@ public final class SystemSessionProperties
     public static boolean isDistributedSortEnabled(Session session)
     {
         return session.getSystemProperty(DISTRIBUTED_SORT, Boolean.class);
+    }
+
+    public static boolean isProgressiveExecutionEnabled(Session session)
+    {
+        return session.getSystemProperty(PROGRESSIVE_EXECUTION_ENABLED, Boolean.class);
+    }
+
+    public static Duration getProgressiveSnapshotInterval(Session session)
+    {
+        return session.getSystemProperty(PROGRESSIVE_SNAPSHOT_INTERVAL, Duration.class);
     }
 
     public static int getMaxRecursionDepth(Session session)

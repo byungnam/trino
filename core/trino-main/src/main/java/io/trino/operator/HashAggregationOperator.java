@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.aggregation.Accumulator;
 import io.trino.operator.aggregation.AccumulatorFactory;
@@ -36,15 +37,19 @@ import io.trino.type.BlockTypeOperators;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.stream.Collectors;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.toTypes;
+import static io.trino.operator.progressive.SnapshotBoundary.SNAPSHOT_BOUNDARY;
 import static io.trino.sql.planner.optimizations.HashGenerationOptimizer.INITIAL_HASH_VALUE;
 import static io.trino.type.TypeUtils.NULL_HASH_CODE;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 public class HashAggregationOperator
         implements Operator
@@ -75,7 +80,20 @@ public class HashAggregationOperator
         private final BlockTypeOperators blockTypeOperators;
         private final boolean useSystemMemory;
 
+        private Optional<Duration> progressiveSnapshotInterval = Optional.empty();
         private boolean closed;
+
+        /**
+         * Makes operators created by this factory periodically emit a snapshot of the current
+         * aggregation result (followed by a snapshot boundary) while input is still being consumed.
+         * Must be called before the first operator is created.
+         */
+        public HashAggregationOperatorFactory withProgressiveSnapshots(Duration snapshotInterval)
+        {
+            checkArgument(!step.isOutputPartial(), "progressive snapshots are supported only for the final aggregation step");
+            this.progressiveSnapshotInterval = Optional.of(requireNonNull(snapshotInterval, "snapshotInterval is null"));
+            return this;
+        }
 
         @VisibleForTesting
         public HashAggregationOperatorFactory(
@@ -226,6 +244,7 @@ public class HashAggregationOperator
                     joinCompiler,
                     blockTypeOperators,
                     useSystemMemory);
+            progressiveSnapshotInterval.ifPresent(hashAggregationOperator::enableProgressiveSnapshots);
             return hashAggregationOperator;
         }
 
@@ -238,7 +257,7 @@ public class HashAggregationOperator
         @Override
         public OperatorFactory duplicate()
         {
-            return new HashAggregationOperatorFactory(
+            HashAggregationOperatorFactory duplicate = new HashAggregationOperatorFactory(
                     operatorId,
                     planNodeId,
                     groupByTypes,
@@ -258,6 +277,8 @@ public class HashAggregationOperator
                     joinCompiler,
                     blockTypeOperators,
                     useSystemMemory);
+            progressiveSnapshotInterval.ifPresent(duplicate::withProgressiveSnapshots);
+            return duplicate;
         }
     }
 
@@ -292,6 +313,12 @@ public class HashAggregationOperator
 
     // for yield when memory is not available
     private Work<?> unfinishedWork;
+
+    // progressive execution
+    private OptionalLong snapshotIntervalNanos = OptionalLong.empty();
+    private long lastSnapshotNanos = System.nanoTime();
+    private boolean inputSinceLastSnapshot;
+    private boolean snapshotInProgress;
 
     public HashAggregationOperator(
             OperatorContext operatorContext,
@@ -345,6 +372,27 @@ public class HashAggregationOperator
         }
     }
 
+    private void enableProgressiveSnapshots(Duration snapshotInterval)
+    {
+        checkState(!step.isOutputPartial(), "progressive snapshots are supported only for the final aggregation step");
+        snapshotIntervalNanos = OptionalLong.of(snapshotInterval.roundTo(NANOSECONDS));
+    }
+
+    /**
+     * A snapshot is taken only between input pages, when new input has arrived since the previous snapshot
+     * and the snapshot interval has elapsed. The in-memory builder evaluates the final values without
+     * modifying the accumulator state, so aggregation simply continues after the snapshot.
+     */
+    private boolean shouldEmitSnapshot()
+    {
+        return snapshotIntervalNanos.isPresent() &&
+                inputSinceLastSnapshot &&
+                aggregationBuilder instanceof InMemoryHashAggregationBuilder &&
+                !hasOrderBy() &&
+                !hasDistinct() &&
+                System.nanoTime() - lastSnapshotNanos >= snapshotIntervalNanos.getAsLong();
+    }
+
     @Override
     public OperatorContext getOperatorContext()
     {
@@ -384,6 +432,7 @@ public class HashAggregationOperator
         checkState(!finishing, "Operator is already finishing");
         requireNonNull(page, "page is null");
         inputProcessed = true;
+        inputSinceLastSnapshot = true;
 
         if (aggregationBuilder == null) {
             // TODO: We ignore spillEnabled here if any aggregate has ORDER BY clause or DISTINCT because they are not yet implemented for spilling.
@@ -497,8 +546,12 @@ public class HashAggregationOperator
                 }
             }
 
-            // only flush if we are finishing or the aggregation builder is full
-            if (!finishing && (aggregationBuilder == null || !aggregationBuilder.isFull())) {
+            if (!finishing && shouldEmitSnapshot()) {
+                // progressive execution: output the current state of the aggregation, but keep aggregating
+                snapshotInProgress = true;
+            }
+            else if (!finishing && (aggregationBuilder == null || !aggregationBuilder.isFull())) {
+                // only flush if we are finishing or the aggregation builder is full
                 return null;
             }
 
@@ -510,6 +563,14 @@ public class HashAggregationOperator
         }
 
         if (outputPages.isFinished()) {
+            if (snapshotInProgress) {
+                // the snapshot is complete; whatever is produced from now on replaces it
+                snapshotInProgress = false;
+                inputSinceLastSnapshot = false;
+                lastSnapshotNanos = System.nanoTime();
+                outputPages = null;
+                return SNAPSHOT_BOUNDARY;
+            }
             closeAggregationBuilder();
             return null;
         }

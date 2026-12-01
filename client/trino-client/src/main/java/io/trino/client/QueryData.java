@@ -18,4 +18,22 @@ import java.util.List;
 public interface QueryData
 {
     Iterable<List<Object>> getData();
+
+    /**
+     * Progressive execution: the sequence number of the result snapshot the data belongs to,
+     * or null when the query is not executed progressively.
+     */
+    default Long getSnapshotId()
+    {
+        return null;
+    }
+
+    /**
+     * Progressive execution: true when the data ends a snapshot that is a partial result.
+     * All the rows received so far must be discarded before processing any further data.
+     */
+    default boolean isSnapshotComplete()
+    {
+        return false;
+    }
 }

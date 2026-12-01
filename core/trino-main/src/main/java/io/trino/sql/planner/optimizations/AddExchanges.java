@@ -31,6 +31,8 @@ import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer.ProgressiveRegion;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.TypeAnalyzer;
@@ -54,6 +56,7 @@ import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.PlanVisitor;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RowNumberNode;
@@ -90,6 +93,7 @@ import static io.trino.SystemSessionProperties.ignoreDownStreamPreferences;
 import static io.trino.SystemSessionProperties.isColocatedJoinEnabled;
 import static io.trino.SystemSessionProperties.isDistributedSortEnabled;
 import static io.trino.SystemSessionProperties.isForceSingleNodeOutput;
+import static io.trino.SystemSessionProperties.isProgressiveExecutionEnabled;
 import static io.trino.sql.planner.FragmentTableScanCounter.countSources;
 import static io.trino.sql.planner.FragmentTableScanCounter.hasMultipleSources;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
@@ -110,6 +114,7 @@ import static io.trino.sql.planner.plan.ExchangeNode.replicatedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.roundRobinExchange;
 import static io.trino.sql.tree.BooleanLiteral.TRUE_LITERAL;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
 
 public class AddExchanges
@@ -131,7 +136,13 @@ public class AddExchanges
     @Override
     public PlanNode optimize(PlanNode plan, Session session, TypeProvider types, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, WarningCollector warningCollector)
     {
-        PlanWithProperties result = plan.accept(new Rewriter(idAllocator, symbolAllocator, session), PreferredProperties.any());
+        // Progressive execution: the aggregation producing snapshots (and thus everything above it) must run
+        // on a single node, so that snapshots of different tasks do not have to be aligned
+        Optional<PlanNodeId> progressiveSnapshotSource = Optional.empty();
+        if (isProgressiveExecutionEnabled(session)) {
+            progressiveSnapshotSource = ProgressiveExecutionAnalyzer.analyze(plan).map(ProgressiveRegion::getSnapshotSource);
+        }
+        PlanWithProperties result = plan.accept(new Rewriter(idAllocator, symbolAllocator, session, progressiveSnapshotSource), PreferredProperties.any());
         return result.getNode();
     }
 
@@ -146,9 +157,11 @@ public class AddExchanges
         private final boolean preferStreamingOperators;
         private final boolean redistributeWrites;
         private final boolean scaleWriters;
+        private final Optional<PlanNodeId> progressiveSnapshotSource;
 
-        public Rewriter(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, Session session)
+        public Rewriter(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, Session session, Optional<PlanNodeId> progressiveSnapshotSource)
         {
+            this.progressiveSnapshotSource = requireNonNull(progressiveSnapshotSource, "progressiveSnapshotSource is null");
             this.idAllocator = idAllocator;
             this.symbolAllocator = symbolAllocator;
             this.types = symbolAllocator.getTypes();
@@ -207,7 +220,8 @@ public class AddExchanges
         {
             Set<Symbol> partitioningRequirement = ImmutableSet.copyOf(node.getGroupingKeys());
 
-            boolean preferSingleNode = node.hasSingleNodeExecutionPreference(metadata);
+            boolean preferSingleNode = node.hasSingleNodeExecutionPreference(metadata) ||
+                    progressiveSnapshotSource.map(node.getId()::equals).orElse(false);
             PreferredProperties preferredProperties = preferSingleNode ? PreferredProperties.undistributed() : PreferredProperties.any();
 
             if (!node.getGroupingKeys().isEmpty()) {

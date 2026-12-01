@@ -119,7 +119,7 @@ public class TestingTrinoClient
     private class MaterializedResultSession
             implements ResultsSession<MaterializedResult>
     {
-        private final ImmutableList.Builder<MaterializedRow> rows = ImmutableList.builder();
+        private final List<MaterializedRow> rows = new ArrayList<>();
 
         private final AtomicReference<List<Type>> types = new AtomicReference<>();
 
@@ -156,6 +156,11 @@ public class TestingTrinoClient
                 checkState(types.get() != null, "data received without types");
                 rows.addAll(mappedCopy(data.getData(), dataToRow(types.get())));
             }
+
+            if (data.isSnapshotComplete()) {
+                // progressive execution: the rows received so far are a partial result, which is replaced by the following data
+                rows.clear();
+            }
         }
 
         @Override
@@ -163,7 +168,7 @@ public class TestingTrinoClient
         {
             checkState(types.get() != null, "never received types for the query");
             return new MaterializedResult(
-                    rows.build(),
+                    ImmutableList.copyOf(rows),
                     types.get(),
                     setSessionProperties,
                     resetSessionProperties,

@@ -14,6 +14,7 @@
 package io.trino.client;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 
@@ -45,6 +46,8 @@ public class QueryResults
     private final List<Warning> warnings;
     private final String updateType;
     private final Long updateCount;
+    private final Long snapshotId;
+    private final boolean snapshotComplete;
 
     @JsonCreator
     public QueryResults(
@@ -58,7 +61,9 @@ public class QueryResults
             @JsonProperty("error") QueryError error,
             @JsonProperty("warnings") List<Warning> warnings,
             @JsonProperty("updateType") String updateType,
-            @JsonProperty("updateCount") Long updateCount)
+            @JsonProperty("updateCount") Long updateCount,
+            @JsonProperty("snapshotId") Long snapshotId,
+            @JsonProperty("snapshotComplete") Boolean snapshotComplete)
     {
         this(
                 id,
@@ -71,7 +76,25 @@ public class QueryResults
                 error,
                 firstNonNull(warnings, ImmutableList.of()),
                 updateType,
-                updateCount);
+                updateCount,
+                snapshotId,
+                firstNonNull(snapshotComplete, false));
+    }
+
+    public QueryResults(
+            String id,
+            URI infoUri,
+            URI partialCancelUri,
+            URI nextUri,
+            List<Column> columns,
+            List<List<Object>> data,
+            StatementStats stats,
+            QueryError error,
+            List<Warning> warnings,
+            String updateType,
+            Long updateCount)
+    {
+        this(id, infoUri, partialCancelUri, nextUri, columns, data, stats, error, warnings, updateType, updateCount, null, null);
     }
 
     public QueryResults(
@@ -87,6 +110,24 @@ public class QueryResults
             String updateType,
             Long updateCount)
     {
+        this(id, infoUri, partialCancelUri, nextUri, columns, data, stats, error, warnings, updateType, updateCount, null, false);
+    }
+
+    public QueryResults(
+            String id,
+            URI infoUri,
+            URI partialCancelUri,
+            URI nextUri,
+            List<Column> columns,
+            Iterable<List<Object>> data,
+            StatementStats stats,
+            QueryError error,
+            List<Warning> warnings,
+            String updateType,
+            Long updateCount,
+            Long snapshotId,
+            boolean snapshotComplete)
+    {
         this.id = requireNonNull(id, "id is null");
         this.infoUri = requireNonNull(infoUri, "infoUri is null");
         this.partialCancelUri = partialCancelUri;
@@ -99,6 +140,38 @@ public class QueryResults
         this.warnings = ImmutableList.copyOf(requireNonNull(warnings, "warnings is null"));
         this.updateType = updateType;
         this.updateCount = updateCount;
+        checkArgument(snapshotId != null || !snapshotComplete, "snapshotComplete set without snapshotId");
+        this.snapshotId = snapshotId;
+        this.snapshotComplete = snapshotComplete;
+    }
+
+    /**
+     * Progressive execution: the sequence number of the result snapshot the {@link #getData() data}
+     * of this response belongs to, or null when the query is not executed progressively.
+     * <p>
+     * A progressive query returns a sequence of snapshots. Each snapshot is a complete result computed
+     * from the part of the input processed so far, and it replaces all the previous snapshots. The data
+     * of the last snapshot is the final result of the query.
+     */
+    @Nullable
+    @JsonProperty
+    @Override
+    public Long getSnapshotId()
+    {
+        return snapshotId;
+    }
+
+    /**
+     * Progressive execution: true when this response contains the last piece of data of a snapshot
+     * that is a partial result. The rows received so far for the snapshot can be presented to the user,
+     * and they must be discarded before the data of the following responses is processed.
+     */
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    @Override
+    public boolean isSnapshotComplete()
+    {
+        return snapshotComplete;
     }
 
     @JsonProperty

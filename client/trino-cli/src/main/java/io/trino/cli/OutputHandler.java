@@ -14,6 +14,7 @@
 package io.trino.cli;
 
 import io.airlift.units.Duration;
+import io.trino.client.QueryData;
 import io.trino.client.StatementClient;
 
 import java.io.Closeable;
@@ -61,6 +62,11 @@ public final class OutputHandler
     public void processRows(StatementClient client)
             throws IOException
     {
+        if (client.isRunning() && client.currentData().getSnapshotId() != null) {
+            processProgressiveRows(client);
+            return;
+        }
+
         BlockingQueue<List<?>> rowQueue = new ArrayBlockingQueue<>(MAX_QUEUED_ROWS);
         CompletableFuture<Void> readerFuture = CompletableFuture.runAsync(() -> {
             while (client.isRunning()) {
@@ -112,6 +118,32 @@ public final class OutputHandler
             propagateIfPossible(e.getCause(), IOException.class);
             throw new RuntimeException(e.getCause());
         }
+    }
+
+    /**
+     * Progressive execution: the result is returned as a sequence of snapshots, each replacing the previous ones.
+     * Complete snapshots are shown as partial results when the printer supports that. The last snapshot is the final result.
+     */
+    private void processProgressiveRows(StatementClient client)
+            throws IOException
+    {
+        List<List<?>> rows = new ArrayList<>();
+        while (client.isRunning()) {
+            QueryData results = client.currentData();
+            Iterable<List<Object>> data = results.getData();
+            if (data != null) {
+                data.forEach(rows::add);
+            }
+            if (results.isSnapshotComplete()) {
+                if (printer.supportsPartialResults()) {
+                    printer.printRows(unmodifiableList(rows), false);
+                    printer.finishPartialResult(results.getSnapshotId());
+                }
+                rows.clear();
+            }
+            client.advance();
+        }
+        printer.printRows(unmodifiableList(rows), true);
     }
 
     private static <E> boolean drainDetectingEnd(BlockingQueue<E> blockingQueue, List<E> buffer, int maxBufferSize, E endToken)

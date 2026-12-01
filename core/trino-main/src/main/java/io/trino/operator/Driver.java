@@ -50,8 +50,10 @@ import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.operator.Operator.NOT_BLOCKED;
+import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static java.lang.Boolean.TRUE;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 //
@@ -388,7 +390,17 @@ public class Driver
                     current.getOperatorContext().recordGetOutput(operationTimer, page);
 
                     // if we got an output page, add it to the next operator
-                    if (page != null && page.getPositionCount() != 0) {
+                    if (isSnapshotBoundary(page)) {
+                        // progressive execution: the boundary carries no rows, but it must be delivered in order
+                        if (!next.acceptsSnapshotBoundary()) {
+                            throw new TrinoException(GENERIC_INTERNAL_ERROR, format(
+                                    "Operator %s does not support progressive execution snapshots",
+                                    next.getOperatorContext().getOperatorType()));
+                        }
+                        next.addInput(page);
+                        movedPage = true;
+                    }
+                    else if (page != null && page.getPositionCount() != 0) {
                         next.addInput(page);
                         next.getOperatorContext().recordAddInput(operationTimer, page);
                         movedPage = true;

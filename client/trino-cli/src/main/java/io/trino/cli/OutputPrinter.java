@@ -23,4 +23,22 @@ public interface OutputPrinter
 
     void finish()
             throws IOException;
+
+    /**
+     * Progressive execution: can this printer present partial results, which are later replaced by the final result?
+     * When not supported, only the final result is printed.
+     */
+    default boolean supportsPartialResults()
+    {
+        return false;
+    }
+
+    /**
+     * Progressive execution: the rows printed so far were a partial result. The rows printed from now on replace them.
+     */
+    default void finishPartialResult(long snapshotId)
+            throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
 }

@@ -27,6 +27,8 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer;
+import io.trino.sql.planner.ProgressiveExecutionAnalyzer.ProgressiveRegion;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SystemPartitioningHandle;
@@ -76,6 +78,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.getTaskWriterCount;
 import static io.trino.SystemSessionProperties.isDistributedSortEnabled;
+import static io.trino.SystemSessionProperties.isProgressiveExecutionEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
@@ -116,7 +119,13 @@ public class AddLocalExchanges
     @Override
     public PlanNode optimize(PlanNode plan, Session session, TypeProvider types, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, WarningCollector warningCollector)
     {
-        PlanWithProperties result = plan.accept(new Rewriter(symbolAllocator, idAllocator, session), any());
+        // Progressive execution: the aggregation producing snapshots and everything above it must be executed
+        // as a single stream, so that snapshots of different drivers do not have to be aligned
+        Optional<ProgressiveRegion> progressiveRegion = Optional.empty();
+        if (isProgressiveExecutionEnabled(session)) {
+            progressiveRegion = ProgressiveExecutionAnalyzer.analyze(plan);
+        }
+        PlanWithProperties result = plan.accept(new Rewriter(symbolAllocator, idAllocator, session, progressiveRegion), any());
         return result.getNode();
     }
 
@@ -126,17 +135,39 @@ public class AddLocalExchanges
         private final PlanNodeIdAllocator idAllocator;
         private final Session session;
         private final TypeProvider types;
+        private final Optional<ProgressiveRegion> progressiveRegion;
 
-        public Rewriter(SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, Session session)
+        public Rewriter(SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, Session session, Optional<ProgressiveRegion> progressiveRegion)
         {
+            this.progressiveRegion = requireNonNull(progressiveRegion, "progressiveRegion is null");
             this.types = symbolAllocator.getTypes();
             this.idAllocator = idAllocator;
             this.session = session;
         }
 
+        private boolean isProgressive(PlanNode node)
+        {
+            return progressiveRegion.isPresent() && progressiveRegion.get().contains(node.getId());
+        }
+
+        private PlanWithProperties planProgressive(PlanNode node)
+        {
+            if (node instanceof OutputNode) {
+                return planAndEnforceChildren(node, singleStream().withOrderSensitivity(), singleStream().withOrderSensitivity());
+            }
+            if (node.getId().equals(progressiveRegion.get().getSnapshotSource())) {
+                // the input of the snapshot source is processed as usual
+                return planAndEnforceChildren(node, singleStream(), defaultParallelism(session));
+            }
+            return planAndEnforceChildren(node, singleStream(), singleStream());
+        }
+
         @Override
         protected PlanWithProperties visitPlan(PlanNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
             return planAndEnforceChildren(
                     node,
                     parentPreferences.withoutPreference().withDefaultParallelism(session),
@@ -158,6 +189,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitOutput(OutputNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             return planAndEnforceChildren(
                     node,
                     any().withOrderSensitivity(),
@@ -178,6 +213,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitProject(ProjectNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             // Special handling for trivial projections. Applies to identity and renaming projections, and constants
             // It might be extended to handle other low-cost projections.
             if (node.getAssignments().getExpressions().stream().allMatch(expression -> expression instanceof SymbolReference || expression instanceof Literal)) {
@@ -221,6 +260,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitSort(SortNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             if (isDistributedSortEnabled(session)) {
                 PlanWithProperties sortPlan = planAndEnforceChildren(node, fixedParallelism(), fixedParallelism());
 
@@ -260,6 +303,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitTopN(TopNNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             if (node.getStep() == TopNNode.Step.PARTIAL) {
                 return planAndEnforceChildren(
                         node,
@@ -278,6 +325,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitLimit(LimitNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             if (node.isWithTies()) {
                 throw new IllegalStateException("Unexpected node: LimitNode with ties");
             }
@@ -300,6 +351,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitDistinctLimit(DistinctLimitNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             // final limit requires that all data be in one stream
             StreamPreferredProperties requiredProperties;
             StreamPreferredProperties preferredProperties;
@@ -329,6 +384,10 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitAggregation(AggregationNode node, StreamPreferredProperties parentPreferences)
         {
+            if (isProgressive(node)) {
+                return planProgressive(node);
+            }
+
             checkState(node.getStep() == AggregationNode.Step.SINGLE, "step of aggregation is expected to be SINGLE, but it is %s", node.getStep());
 
             if (node.hasSingleNodeExecutionPreference(metadata)) {

@@ -26,7 +26,12 @@ import static com.google.common.base.Preconditions.checkArgument;
 public enum PageCodecMarker
 {
     COMPRESSED(1),
-    ENCRYPTED(2);
+    ENCRYPTED(2),
+    /**
+     * The page carries no data. It is the progressive execution snapshot boundary
+     * (see {@code io.trino.operator.progressive.SnapshotBoundary}).
+     */
+    SNAPSHOT_BOUNDARY(3);
 
     private final int mask;
 

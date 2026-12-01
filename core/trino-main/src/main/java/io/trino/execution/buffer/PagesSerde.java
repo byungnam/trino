@@ -19,6 +19,7 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.execution.buffer.PageCodecMarker.MarkerSet;
+import io.trino.operator.progressive.SnapshotBoundary;
 import io.trino.spi.Page;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spiller.SpillCipher;
@@ -29,10 +30,13 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.execution.buffer.PageCodecMarker.COMPRESSED;
 import static io.trino.execution.buffer.PageCodecMarker.ENCRYPTED;
+import static io.trino.execution.buffer.PageCodecMarker.SNAPSHOT_BOUNDARY;
 import static io.trino.execution.buffer.PagesSerdeUtil.readRawPage;
 import static io.trino.execution.buffer.PagesSerdeUtil.writeRawPage;
+import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -63,6 +67,12 @@ public class PagesSerde
 
     public SerializedPage serialize(PagesSerdeContext context, Page page)
     {
+        if (isSnapshotBoundary(page)) {
+            MarkerSet markers = MarkerSet.empty();
+            markers.add(SNAPSHOT_BOUNDARY);
+            return new SerializedPage(EMPTY_SLICE, markers, 0, 0);
+        }
+
         DynamicSliceOutput serializationBuffer = context.acquireSliceOutput(toIntExact(page.getSizeInBytes() + Integer.BYTES)); // block length is an int
         byte[] inUseTempBuffer = null;
         try {
@@ -130,6 +140,10 @@ public class PagesSerde
     public Page deserialize(PagesSerdeContext context, SerializedPage serializedPage)
     {
         checkArgument(serializedPage != null, "serializedPage is null");
+
+        if (serializedPage.isSnapshotBoundary()) {
+            return SnapshotBoundary.SNAPSHOT_BOUNDARY;
+        }
 
         Slice slice = serializedPage.getSlice();
         // This buffer *must not* be released at the end, since block decoding might create references to the buffer but

@@ -40,6 +40,16 @@ public interface Operator
     boolean needsInput();
 
     /**
+     * Returns true if this operator understands the progressive execution snapshot boundary
+     * (see {@link io.trino.operator.progressive.SnapshotBoundary}) and can receive it via
+     * {@link #addInput(Page)}. Operators that return false never receive a boundary.
+     */
+    default boolean acceptsSnapshotBoundary()
+    {
+        return false;
+    }
+
+    /**
      * Adds an input page to the operator.  This method will only be called if
      * {@code needsInput()} returns true.
      */
