@@ -33,9 +33,11 @@ import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.execution.buffer.PageCodecMarker.COMPRESSED;
 import static io.trino.execution.buffer.PageCodecMarker.ENCRYPTED;
+import static io.trino.execution.buffer.PageCodecMarker.SNAPSHOT_ABORTED;
 import static io.trino.execution.buffer.PageCodecMarker.SNAPSHOT_BOUNDARY;
 import static io.trino.execution.buffer.PagesSerdeUtil.readRawPage;
 import static io.trino.execution.buffer.PagesSerdeUtil.writeRawPage;
+import static io.trino.operator.progressive.SnapshotBoundary.isAbortedSnapshot;
 import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.lang.Math.toIntExact;
@@ -70,6 +72,9 @@ public class PagesSerde
         if (isSnapshotBoundary(page)) {
             MarkerSet markers = MarkerSet.empty();
             markers.add(SNAPSHOT_BOUNDARY);
+            if (isAbortedSnapshot(page)) {
+                markers.add(SNAPSHOT_ABORTED);
+            }
             return new SerializedPage(EMPTY_SLICE, markers, 0, 0);
         }
 
@@ -142,7 +147,7 @@ public class PagesSerde
         checkArgument(serializedPage != null, "serializedPage is null");
 
         if (serializedPage.isSnapshotBoundary()) {
-            return SnapshotBoundary.SNAPSHOT_BOUNDARY;
+            return serializedPage.isSnapshotAborted() ? SnapshotBoundary.SNAPSHOT_ABORTED : SnapshotBoundary.SNAPSHOT_BOUNDARY;
         }
 
         Slice slice = serializedPage.getSlice();

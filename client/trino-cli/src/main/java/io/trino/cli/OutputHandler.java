@@ -135,7 +135,7 @@ public final class OutputHandler
                 data.forEach(rows::add);
             }
             if (results.isSnapshotComplete()) {
-                if (printer.supportsPartialResults()) {
+                if (printer.supportsPartialResults() && !results.isSnapshotFailed()) {
                     printer.printRows(unmodifiableList(rows), false);
                     printer.finishPartialResult(results.getSnapshotId());
                 }

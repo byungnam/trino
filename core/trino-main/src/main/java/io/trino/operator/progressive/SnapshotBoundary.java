@@ -28,17 +28,31 @@ import io.trino.spi.Page;
  * and whatever follows replaces it". The pages following the last boundary are the exact final result,
  * so a consumer that discards everything up to the last boundary observes regular query semantics.
  * <p>
- * The boundary is represented by a singleton page that is compared by identity. It is preserved by
+ * A snapshot that could not be computed, because an operator failed for the partial input (for example
+ * a division by an aggregate that is still zero), ends with the {@link #SNAPSHOT_ABORTED} boundary instead.
+ * The pages of such a snapshot are meaningless and must be dropped. A failure of the final result
+ * is a regular query failure.
+ * <p>
+ * The boundaries are represented by singleton pages that are compared by identity. They are preserved by
  * {@link io.trino.execution.buffer.PagesSerde} using a dedicated {@link io.trino.execution.buffer.PageCodecMarker}.
  */
 public final class SnapshotBoundary
 {
     public static final Page SNAPSHOT_BOUNDARY = new Page(0);
+    public static final Page SNAPSHOT_ABORTED = new Page(0);
 
     private SnapshotBoundary() {}
 
     public static boolean isSnapshotBoundary(Page page)
     {
-        return page == SNAPSHOT_BOUNDARY;
+        return page == SNAPSHOT_BOUNDARY || page == SNAPSHOT_ABORTED;
+    }
+
+    /**
+     * Is this a boundary ending a snapshot that must be dropped?
+     */
+    public static boolean isAbortedSnapshot(Page page)
+    {
+        return page == SNAPSHOT_ABORTED;
     }
 }

@@ -20,6 +20,7 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.execution.buffer.PageCodecMarker.COMPRESSED;
 import static io.trino.execution.buffer.PageCodecMarker.ENCRYPTED;
+import static io.trino.execution.buffer.PageCodecMarker.SNAPSHOT_ABORTED;
 import static io.trino.execution.buffer.PageCodecMarker.SNAPSHOT_BOUNDARY;
 import static java.util.Objects.requireNonNull;
 
@@ -68,6 +69,11 @@ public class SerializedPage
     public boolean isSnapshotBoundary()
     {
         return SNAPSHOT_BOUNDARY.isSet(pageCodecMarkers);
+    }
+
+    public boolean isSnapshotAborted()
+    {
+        return SNAPSHOT_ABORTED.isSet(pageCodecMarkers);
     }
 
     public int getPositionCount()

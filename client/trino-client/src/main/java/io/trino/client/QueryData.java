@@ -36,4 +36,13 @@ public interface QueryData
     {
         return false;
     }
+
+    /**
+     * Progressive execution: true when the snapshot ended by the data could not be computed
+     * from the input processed so far, so its rows must be discarded without presenting them.
+     */
+    default boolean isSnapshotFailed()
+    {
+        return false;
+    }
 }

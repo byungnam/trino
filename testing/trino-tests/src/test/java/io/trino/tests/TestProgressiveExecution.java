@@ -31,12 +31,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.SystemSessionProperties.PROGRESSIVE_EXECUTION_ENABLED;
 import static io.trino.SystemSessionProperties.PROGRESSIVE_SNAPSHOT_INTERVAL;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Test(singleThreaded = true)
 public class TestProgressiveExecution
         extends AbstractTestQueryFramework
 {
@@ -46,6 +49,8 @@ public class TestProgressiveExecution
     {
         return TpchQueryRunnerBuilder.builder().build();
     }
+
+    private static final AtomicInteger failedSnapshots = new AtomicInteger();
 
     private Session progressiveSession()
     {
@@ -109,6 +114,26 @@ public class TestProgressiveExecution
             }
         }
         assertThat(snapshots.get(snapshots.size() - 1)).hasSize(7);
+    }
+
+    @Test
+    public void testFailureOfPartialResultDoesNotFailQuery()
+    {
+        // The division fails for every partial result, because the divisor is zero until all the rows are counted.
+        // Only a failure of the final result is a failure of the query.
+        @Language("SQL") String sql = "SELECT 100 / (count(*) / 6001215) FROM tpch.sf1.lineitem";
+        failedSnapshots.set(0);
+        List<List<List<Object>>> snapshots = executeProgressive(sql);
+        assertThat(failedSnapshots.get()).as("number of failed snapshots").isGreaterThan(0);
+        // Failed snapshots are not presented. A partial result taken after the last row was counted is already correct.
+        assertThat(snapshots).isNotEmpty();
+        for (List<List<Object>> snapshot : snapshots) {
+            assertThat(snapshot).hasSize(1);
+            assertThat(((Number) snapshot.get(0).get(0)).longValue()).isEqualTo(100L);
+        }
+
+        assertThatThrownBy(() -> executeProgressive("SELECT 100 / (count(*) / 6001216) FROM tpch.sf1.lineitem"))
+                .hasMessageContaining("Division by zero");
     }
 
     @Test
@@ -176,7 +201,12 @@ public class TestProgressiveExecution
                         data.getData().forEach(current::add);
                     }
                     if (data.isSnapshotComplete()) {
-                        snapshots.add(current);
+                        if (data.isSnapshotFailed()) {
+                            failedSnapshots.incrementAndGet();
+                        }
+                        else {
+                            snapshots.add(current);
+                        }
                         current = new ArrayList<>();
                         expectedSnapshotId++;
                     }

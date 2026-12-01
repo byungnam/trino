@@ -100,6 +100,7 @@ import static io.airlift.concurrent.MoreFutures.addTimeout;
 import static io.trino.SystemSessionProperties.isExchangeCompressionEnabled;
 import static io.trino.SystemSessionProperties.isProgressiveExecutionEnabled;
 import static io.trino.execution.QueryState.FAILED;
+import static io.trino.operator.progressive.SnapshotBoundary.isAbortedSnapshot;
 import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static io.trino.server.protocol.QueryResultRows.queryResultRowsBuilder;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
@@ -142,6 +143,9 @@ class Query
 
     @GuardedBy("this")
     private boolean resultSnapshotComplete;
+
+    @GuardedBy("this")
+    private boolean resultSnapshotFailed;
 
     @GuardedBy("this")
     private OptionalLong nextToken = OptionalLong.of(0);
@@ -494,12 +498,14 @@ class Query
                 queryInfo.getUpdateType(),
                 updateCount,
                 progressiveExecution ? resultSnapshotId : null,
-                resultSnapshotComplete);
+                resultSnapshotComplete,
+                resultSnapshotFailed);
 
         if (resultSnapshotComplete) {
             // the data returned from now on belongs to the next snapshot
             resultSnapshotId++;
             resultSnapshotComplete = false;
+            resultSnapshotFailed = false;
         }
 
         // cache the new result
@@ -542,6 +548,8 @@ class Query
                     // Progressive execution: the rows returned so far form a complete partial result.
                     // The rows that follow replace it, so they must not be returned in the same response.
                     resultSnapshotComplete = true;
+                    // the snapshot could not be computed for the partial input, so its rows must not be presented
+                    resultSnapshotFailed = isAbortedSnapshot(page);
                     break;
                 }
                 bytes += page.getLogicalSizeInBytes();

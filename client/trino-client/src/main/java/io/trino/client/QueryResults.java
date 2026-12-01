@@ -48,6 +48,7 @@ public class QueryResults
     private final Long updateCount;
     private final Long snapshotId;
     private final boolean snapshotComplete;
+    private final boolean snapshotFailed;
 
     @JsonCreator
     public QueryResults(
@@ -63,7 +64,8 @@ public class QueryResults
             @JsonProperty("updateType") String updateType,
             @JsonProperty("updateCount") Long updateCount,
             @JsonProperty("snapshotId") Long snapshotId,
-            @JsonProperty("snapshotComplete") Boolean snapshotComplete)
+            @JsonProperty("snapshotComplete") Boolean snapshotComplete,
+            @JsonProperty("snapshotFailed") Boolean snapshotFailed)
     {
         this(
                 id,
@@ -78,7 +80,8 @@ public class QueryResults
                 updateType,
                 updateCount,
                 snapshotId,
-                firstNonNull(snapshotComplete, false));
+                firstNonNull(snapshotComplete, false),
+                firstNonNull(snapshotFailed, false));
     }
 
     public QueryResults(
@@ -94,7 +97,7 @@ public class QueryResults
             String updateType,
             Long updateCount)
     {
-        this(id, infoUri, partialCancelUri, nextUri, columns, data, stats, error, warnings, updateType, updateCount, null, null);
+        this(id, infoUri, partialCancelUri, nextUri, columns, data, stats, error, warnings, updateType, updateCount, null, null, null);
     }
 
     public QueryResults(
@@ -110,7 +113,7 @@ public class QueryResults
             String updateType,
             Long updateCount)
     {
-        this(id, infoUri, partialCancelUri, nextUri, columns, data, stats, error, warnings, updateType, updateCount, null, false);
+        this(id, infoUri, partialCancelUri, nextUri, columns, data, stats, error, warnings, updateType, updateCount, null, false, false);
     }
 
     public QueryResults(
@@ -126,7 +129,8 @@ public class QueryResults
             String updateType,
             Long updateCount,
             Long snapshotId,
-            boolean snapshotComplete)
+            boolean snapshotComplete,
+            boolean snapshotFailed)
     {
         this.id = requireNonNull(id, "id is null");
         this.infoUri = requireNonNull(infoUri, "infoUri is null");
@@ -143,6 +147,8 @@ public class QueryResults
         checkArgument(snapshotId != null || !snapshotComplete, "snapshotComplete set without snapshotId");
         this.snapshotId = snapshotId;
         this.snapshotComplete = snapshotComplete;
+        checkArgument(snapshotComplete || !snapshotFailed, "snapshotFailed set without snapshotComplete");
+        this.snapshotFailed = snapshotFailed;
     }
 
     /**
@@ -172,6 +178,20 @@ public class QueryResults
     public boolean isSnapshotComplete()
     {
         return snapshotComplete;
+    }
+
+    /**
+     * Progressive execution: true when the snapshot that this response completes could not be computed
+     * from the input processed so far (for example, because of a division by an aggregate that is still zero).
+     * The rows received for the snapshot must be discarded without presenting them. This is not a failure
+     * of the query: the following snapshots, and the final result, may be computed successfully.
+     */
+    @JsonProperty
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    @Override
+    public boolean isSnapshotFailed()
+    {
+        return snapshotFailed;
     }
 
     @JsonProperty

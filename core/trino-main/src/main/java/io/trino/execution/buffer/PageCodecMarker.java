@@ -31,7 +31,11 @@ public enum PageCodecMarker
      * The page carries no data. It is the progressive execution snapshot boundary
      * (see {@code io.trino.operator.progressive.SnapshotBoundary}).
      */
-    SNAPSHOT_BOUNDARY(3);
+    SNAPSHOT_BOUNDARY(3),
+    /**
+     * Set together with {@link #SNAPSHOT_BOUNDARY} when the snapshot ending at the boundary must be dropped.
+     */
+    SNAPSHOT_ABORTED(4);
 
     private final int mask;
 

@@ -24,7 +24,9 @@ import io.trino.spi.Page;
 import javax.annotation.concurrent.GuardedBy;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.operator.progressive.SnapshotBoundary.SNAPSHOT_ABORTED;
 import static io.trino.operator.progressive.SnapshotBoundary.SNAPSHOT_BOUNDARY;
+import static io.trino.operator.progressive.SnapshotBoundary.isAbortedSnapshot;
 import static io.trino.operator.progressive.SnapshotBoundary.isSnapshotBoundary;
 import static java.util.Objects.requireNonNull;
 
@@ -37,6 +39,10 @@ import static java.util.Objects.requireNonNull;
  * and a new instance is created for the next snapshot. This way every operator of the pipeline
  * computes its regular result for each partial input, and the last instance, which is finished
  * by the regular {@link #finish()} call, computes the final result.
+ * <p>
+ * A failure of the wrapped operator while it processes a snapshot that is not the final result
+ * does not fail the query. The snapshot is ended with {@link SnapshotBoundary#SNAPSHOT_ABORTED} instead,
+ * so that the consumer drops it.
  * <p>
  * When no boundary ever arrives, this operator is a transparent pass-through.
  */
@@ -123,6 +129,11 @@ public class SnapshotReplayOperator
     private Operator operator;
     // a boundary was received and the current operator is producing the rest of its output
     private boolean flushing;
+    // the current snapshot cannot be computed, and the rest of its input is dropped
+    private boolean discarding;
+    // why the current snapshot cannot be computed, when it failed in this operator
+    private RuntimeException snapshotFailure;
+    private boolean abortedBoundaryPending;
     private boolean finishing;
     private boolean closed;
 
@@ -154,8 +165,11 @@ public class SnapshotReplayOperator
     @Override
     public boolean needsInput()
     {
-        if (finishing || flushing) {
+        if (finishing || flushing || abortedBoundaryPending) {
             return false;
+        }
+        if (discarding) {
+            return true;
         }
         // An operator may finish before its input ends (e.g. LIMIT). The rest of the snapshot
         // is then irrelevant, but the upstream operators must keep running to produce the next
@@ -167,37 +181,109 @@ public class SnapshotReplayOperator
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
-        checkState(!finishing && !flushing, "Operator does not need input");
+        checkState(!finishing && !flushing && !abortedBoundaryPending, "Operator does not need input");
 
         if (isSnapshotBoundary(page)) {
+            if (discarding || isAbortedSnapshot(page)) {
+                // The snapshot failed here or upstream. This is not a failure of the query,
+                // because the snapshot is superseded by the following one.
+                if (!discarding) {
+                    replaceOperator();
+                }
+                discarding = false;
+                snapshotFailure = null;
+                abortedBoundaryPending = true;
+                return;
+            }
             flushing = true;
-            operator.finish();
+            try {
+                operator.finish();
+            }
+            catch (RuntimeException e) {
+                handleFailure(e);
+            }
             return;
         }
 
-        if (operator.isFinished()) {
+        if (discarding || operator.isFinished()) {
             return;
         }
-        operator.addInput(page);
+        try {
+            operator.addInput(page);
+        }
+        catch (RuntimeException e) {
+            handleFailure(e);
+        }
     }
 
     @Override
     public Page getOutput()
     {
-        if (!operator.isFinished()) {
-            Page page = operator.getOutput();
-            if (page != null) {
-                return page;
-            }
+        if (abortedBoundaryPending) {
+            abortedBoundaryPending = false;
+            return SNAPSHOT_ABORTED;
+        }
+        if (discarding) {
+            return null;
         }
 
-        if (flushing && operator.isFinished()) {
-            // the snapshot is fully processed: forward the boundary and start over for the next snapshot
-            flushing = false;
-            replaceOperator();
-            return SNAPSHOT_BOUNDARY;
+        try {
+            if (!operator.isFinished()) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    return page;
+                }
+            }
+
+            if (flushing && operator.isFinished()) {
+                // the snapshot is fully processed: forward the boundary and start over for the next snapshot
+                flushing = false;
+                replaceOperator();
+                return SNAPSHOT_BOUNDARY;
+            }
+        }
+        catch (RuntimeException e) {
+            handleFailure(e);
         }
         return null;
+    }
+
+    /**
+     * An operator may fail for a partial input even though it does not fail for the complete input,
+     * e.g. a division by an aggregate that is still zero. Such a failure only invalidates the snapshot.
+     * Whether the failed snapshot is the final result is known only when the boundary or the end
+     * of the input arrives, so the failure is kept until then.
+     */
+    private void handleFailure(RuntimeException failure)
+    {
+        if (flushing) {
+            // the boundary of the snapshot has been received already, so this is not the final result
+            flushing = false;
+            resetOperatorAfterFailure(failure);
+            abortedBoundaryPending = true;
+            return;
+        }
+        if (finishing) {
+            // the final result failed
+            throw failure;
+        }
+        resetOperatorAfterFailure(failure);
+        discarding = true;
+        snapshotFailure = failure;
+    }
+
+    private void resetOperatorAfterFailure(RuntimeException failure)
+    {
+        try {
+            replaceOperator();
+        }
+        catch (RuntimeException e) {
+            // the state of the pipeline is unknown, so the failure cannot be contained
+            if (e != failure) {
+                failure.addSuppressed(e);
+            }
+            throw failure;
+        }
     }
 
     private void replaceOperator()
@@ -226,6 +312,18 @@ public class SnapshotReplayOperator
     @Override
     public void finish()
     {
+        if (discarding) {
+            // the input ended without a boundary, so the snapshot that failed is the final result
+            RuntimeException failure = snapshotFailure;
+            discarding = false;
+            snapshotFailure = null;
+            finishing = true;
+            operator.finish();
+            if (failure != null) {
+                throw failure;
+            }
+            return;
+        }
         finishing = true;
         // when flushing, the operator has been finished already, and its replacement will be finished upon creation
         operator.finish();
@@ -234,7 +332,7 @@ public class SnapshotReplayOperator
     @Override
     public boolean isFinished()
     {
-        return finishing && !flushing && operator.isFinished();
+        return finishing && !flushing && !abortedBoundaryPending && operator.isFinished();
     }
 
     @Override

@@ -56,6 +56,11 @@ to every partial result of the aggregation:
     ORDER BY c DESC
     LIMIT 10
 
+An expression may fail for a partial result even though it does not fail for
+the final result, for example a division by an aggregate that is still zero.
+Such a failure does not fail the query. The partial result is dropped, and the
+query continues. Only a failure of the final result is a failure of the query.
+
 The part of the query below the snapshot source, including table scans, joins
 and partial aggregations, is executed as usual on all the workers.
 
@@ -91,7 +96,7 @@ Client protocol
 ---------------
 
 The responses of the client REST API (``/v1/statement``) for
-a progressive query include two additional fields:
+a progressive query include additional fields:
 
 * ``snapshotId`` is the sequence number of the snapshot the ``data`` of the
   response belongs to.
@@ -99,6 +104,10 @@ a progressive query include two additional fields:
   a snapshot that is a partial result. The client can present the rows received
   for the snapshot, and it must discard them before processing the following
   responses.
+
+* ``snapshotFailed`` is ``true``, together with ``snapshotComplete``, when the
+  snapshot could not be computed from the input processed so far. The client
+  must discard the rows received for the snapshot without presenting them.
 
 The rows of the last snapshot, which is never marked as complete, are the result
 of the query.
